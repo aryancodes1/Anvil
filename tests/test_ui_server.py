@@ -159,3 +159,37 @@ def test_model_mode_undo_clear(ui):
     req(base, "/api/clear", state, "POST", {})
     assert state.agent.messages == []
     assert req(base, "/api/nope", state, "POST", {})[0] == 404
+
+
+def test_browse_lists_subfolders(ui, tmp_path):
+    state, _, base = ui
+    (tmp_path / "zeta").mkdir()
+    (tmp_path / ".hidden").mkdir()
+    r = json.loads(req(base, "/api/browse?path=" + str(tmp_path), state)[1])
+    names = [d["name"] for d in r["dirs"]]
+    assert "src" in names and "zeta" in names and ".hidden" not in names and "main.py" not in names
+    assert r["parent"] == str(tmp_path.resolve().parent) and r["places"][0]["name"] == "Home"
+    assert req(base, "/api/browse?path=/no/such/dir", state)[0] == 400
+    assert req(base, "/api/browse", state, token=False)[0] == 403
+
+
+def test_open_folder_switches_workspace(ui, tmp_path_factory):
+    state, _, base = ui
+    other = tmp_path_factory.mktemp("other")
+    (other / "readme.md").write_text("hello")
+    state.agent.messages.append(object())
+    info = json.loads(req(base, "/api/open", state, "POST", {"path": str(other)})[1])
+    assert info["root"] == str(other.resolve()) and state.agent.messages == []
+    assert [i["name"] for i in json.loads(req(base, "/api/tree?path=", state)[1])] == ["readme.md"]
+    assert json.loads(req(base, "/api/file?path=readme.md", state)[1])["content"] == "hello"
+    assert json.loads(req(base, "/api/run", state, "POST", {"command": "pwd"})[1])["output"] == str(other.resolve())
+    assert req(base, "/api/open", state, "POST", {"path": str(other / "nope")})[0] == 400
+
+
+def test_open_folder_refused_while_agent_busy(ui, tmp_path_factory):
+    state, _, base = ui
+    state.busy.acquire()
+    try:
+        assert req(base, "/api/open", state, "POST", {"path": str(tmp_path_factory.mktemp("x"))})[0] == 400
+    finally:
+        state.busy.release()

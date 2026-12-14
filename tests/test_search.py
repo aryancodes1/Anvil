@@ -68,3 +68,12 @@ def test_glob(repo):
     assert "src/app.py" in Glob().run({"pattern": "**/*.py"}, repo).content
     assert "src/util.ts" in Glob().run({"pattern": "*.ts"}, repo).content
     assert Glob().run({"pattern": "*.rb"}, repo).content == "no files match"
+
+
+def test_walker_stops_at_limit(tmp_path):
+    from anvil.index.walker import _walk_files
+    for i in range(5):
+        (tmp_path / f"d{i}").mkdir()
+        for j in range(3):
+            (tmp_path / f"d{i}" / f"f{j}.txt").write_text("x")
+    assert len(_walk_files(tmp_path, limit=4)) < 15

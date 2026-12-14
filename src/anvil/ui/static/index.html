@@ -113,6 +113,21 @@
   .spin { display: inline-block; width: 10px; height: 10px; border: 2px solid #fff6; border-top-color: #fff; border-radius: 50%;
     animation: spin .8s linear infinite; vertical-align: -1px; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  #picker-bg { position: fixed; inset: 0; background: #0008; display: none; align-items: flex-start; justify-content: center; z-index: 50; }
+  #picker { margin-top: 60px; width: min(620px, 92vw); max-height: 75vh; background: var(--side); border: 1px solid var(--border);
+    border-radius: 6px; box-shadow: 0 8px 30px #000a; display: flex; flex-direction: column; }
+  #picker .head { padding: 12px 14px 8px; font-weight: 600; }
+  #picker .path { display: flex; gap: 6px; padding: 0 14px 8px; }
+  #picker .path input { flex: 1; background: var(--input); color: var(--text); border: 1px solid transparent; border-radius: 2px; height: 26px; padding: 0 8px; font: 12px var(--mono); }
+  #picker .places { display: flex; gap: 6px; padding: 0 14px 8px; flex-wrap: wrap; }
+  #picker .places button, #picker .path button, #picker .foot button { background: #3a3d41; border: 0; border-radius: 2px; padding: 4px 10px; }
+  #picker .foot button.primary { background: var(--accent); color: #fff; }
+  #picker .list { overflow: auto; flex: 1; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); min-height: 160px; }
+  #picker .list div { padding: 5px 14px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #picker .list div:hover { background: var(--hover); }
+  #picker .foot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 14px; align-items: center; }
+  #picker .foot .err { color: var(--red); margin-right: auto; font-size: 12px; }
+  .open-btn { margin: 4px 12px 8px; background: var(--accent); color: #fff; border: 0; border-radius: 2px; padding: 5px 0; }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-thumb { background: #79797966; }
   ::-webkit-scrollbar-corner { background: transparent; }
@@ -129,9 +144,10 @@
 
   <aside id="sidebar">
     <div class="pane-title">Explorer
-      <span class="actions"><button id="refresh" title="Refresh">⟳</button><button id="collapse" title="Collapse folders">⊟</button></span>
+      <span class="actions"><button id="open-folder-icon" title="Open Folder… (⌘O)">📂</button><button id="refresh" title="Refresh">⟳</button><button id="collapse" title="Collapse folders">⊟</button></span>
     </div>
-    <div class="root-name" id="root-name"></div>
+    <div class="root-name" id="root-name" title=""></div>
+    <button class="open-btn" id="open-folder">Open Folder…</button>
     <div id="tree"></div>
   </aside>
 
@@ -141,7 +157,7 @@
       <div id="editor"></div>
       <textarea id="fallback" spellcheck="false"></textarea>
       <div id="welcome"><div class="big">Anvil</div>
-        <div class="keys">Open a file from the Explorer<br>⌘S / Ctrl+S save · ⌘J / Ctrl+J toggle terminal<br>Ask the agent on the right</div></div>
+        <div class="keys">Open Folder… (⌘O) to pick any project<br>Open a file from the Explorer<br>⌘S / Ctrl+S save · ⌘J / Ctrl+J toggle terminal<br>Ask the agent on the right</div></div>
     </div>
     <div id="panel">
       <div class="resize-y" id="resize-term"></div>
@@ -179,6 +195,14 @@
   </footer>
 </div>
 
+<div id="picker-bg"><div id="picker">
+  <div class="head">Open Folder</div>
+  <div class="path"><button id="pk-up" title="Parent folder">↑</button><input id="pk-path" spellcheck="false"></div>
+  <div class="places" id="pk-places"></div>
+  <div class="list" id="pk-list"></div>
+  <div class="foot"><span class="err" id="pk-err"></span><button id="pk-cancel">Cancel</button><button class="primary" id="pk-open">Open</button></div>
+</div></div>
+
 <script>
 const TOKEN = "__ANVIL_TOKEN__";
 const $ = (id) => document.getElementById(id);
@@ -203,6 +227,8 @@ function costLabel(report) {
 async function loadInfo() {
   const info = await api("/api/info");
   $("root-name").textContent = info.name;
+  $("root-name").title = info.root;
+  state.root = info.root;
   $("title-text").textContent = info.name + " — Anvil";
   $("model").value = info.model;
   $("st-model").textContent = info.model;
@@ -454,6 +480,47 @@ async function sendChat() {
   loadInfo();
 }
 
+/* ---------- open folder ---------- */
+const picker = { path: "", parent: null };
+async function browse(path) {
+  $("pk-err").textContent = "";
+  try {
+    const r = await api("/api/browse?path=" + encodeURIComponent(path || ""));
+    picker.path = r.path; picker.parent = r.parent;
+    $("pk-path").value = r.path;
+    $("pk-places").innerHTML = "";
+    r.places.forEach((pl) => { const b = document.createElement("button"); b.textContent = pl.name; b.onclick = () => browse(pl.path); $("pk-places").appendChild(b); });
+    const list = $("pk-list"); list.innerHTML = "";
+    if (!r.dirs.length) list.innerHTML = '<div style="color:var(--muted);cursor:default">No sub-folders</div>';
+    r.dirs.forEach((d) => { const el = document.createElement("div"); el.textContent = "📁  " + d.name; el.title = "Double-click to open in Anvil";
+      el.onclick = () => browse(d.path); el.ondblclick = () => openFolder(d.path); list.appendChild(el); });
+  } catch (e) { $("pk-err").textContent = e.message; }
+}
+function showPicker() {
+  if (state.busy) { addMsg("notice", "Wait for the agent to finish before opening another folder."); return; }
+  $("picker-bg").style.display = "flex";
+  browse(state.root ? state.root.split("/").slice(0, -1).join("/") : "");
+}
+const hidePicker = () => { $("picker-bg").style.display = "none"; };
+async function openFolder(path) {
+  if (state.tabs.some((t) => t.dirty) && !confirm("You have unsaved changes. Open another folder anyway?")) return;
+  try { await api("/api/open", { method: "POST", body: JSON.stringify({ path }) }); }
+  catch (e) { $("pk-err").textContent = e.message; return; }
+  hidePicker();
+  for (const t of state.tabs) if (t.model) t.model.dispose();
+  state.tabs = []; state.open = new Set([""]); activate(null);
+  $("messages").innerHTML = ""; $("term").innerHTML = ""; $("term-prompt").textContent = "$";
+  await loadInfo(); renderTree();
+  addMsg("notice", "Opened " + path + ". New conversation started.");
+}
+$("open-folder").onclick = showPicker;
+$("open-folder-icon").onclick = showPicker;
+$("pk-cancel").onclick = hidePicker;
+$("pk-up").onclick = () => picker.parent && browse(picker.parent);
+$("pk-open").onclick = () => openFolder($("pk-path").value.trim() || picker.path);
+$("pk-path").onkeydown = (e) => { if (e.key === "Enter") browse($("pk-path").value.trim()); if (e.key === "Escape") hidePicker(); };
+$("picker-bg").onclick = (e) => { if (e.target === $("picker-bg")) hidePicker(); };
+
 /* ---------- resizing ---------- */
 function dragger(handle, onMove) {
   handle.onmousedown = (e) => {
@@ -485,6 +552,8 @@ $("undo").onclick = async () => { const r = await api("/api/undo", { method: "PO
 $("new-chat").onclick = async () => { if (state.busy) return; await api("/api/clear", { method: "POST" }); $("messages").innerHTML = ""; addMsg("notice", "new conversation"); };
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveActive(); }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") { e.preventDefault(); showPicker(); }
+  if (e.key === "Escape") hidePicker();
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") { e.preventDefault(); const p = $("panel"); const hidden = p.style.display === "none"; p.style.display = hidden ? "flex" : "none"; $("center").style.setProperty("--term-h", hidden ? "220px" : "0px"); }
 });
 window.addEventListener("beforeunload", (e) => { if (state.tabs.some((t) => t.dirty)) { e.preventDefault(); e.returnValue = ""; } });

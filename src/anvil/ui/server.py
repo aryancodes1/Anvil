@@ -9,6 +9,8 @@ API
   GET  /api/info              model, root, mode, providers
   GET  /api/tree?path=        one directory level (lazy explorer)
   GET  /api/file?path=        file text
+  GET  /api/browse?path=      sub-folders, for Open Folder
+  POST /api/open              {path}  switch the workspace folder
   PUT  /api/file              {path, content}  save from the editor
   POST /api/run               {command}  terminal panel (runs via the bash tool)
   POST /api/chat              {text}  agent turn, streamed as Server-Sent Events
@@ -51,20 +53,56 @@ class UIState:
 
     def __init__(self, root: Path, model: str | None = None, mode: str = "ask",
                  provider_factory: Callable[..., Any] = make_provider, compact_at: int = 120_000) -> None:
-        self.root = Path(root).resolve()
         self.token = secrets.token_urlsafe(24)
         self.provider_factory = provider_factory
         self.permissions = Permissions(mode, ask=self._ask)
-        self.ctx = ToolContext(root=self.root, permissions=self.permissions)
         self.registry = default_registry()
         self.cost = CostTracker()
-        self.index = RepoIndex(self.root, self.ctx.state_dir / "index.json")
         self.compact_at = compact_at
         self.events: queue.Queue | None = None  # the open chat stream, if any
         self.pending: dict[str, dict[str, Any]] = {}  # permission id -> {"event", "answer"}
         self.busy = threading.Lock()
         self.provider = self._provider(model)
+        self._set_root(Path(root))
+
+    def _set_root(self, root: Path) -> None:
+        self.root = root.expanduser().resolve()
+        self.ctx = ToolContext(root=self.root, permissions=self.permissions)
+        self.index = RepoIndex(self.root, self.ctx.state_dir / "index.json")
         self.agent = self._new_agent()
+
+    def open_folder(self, path: str) -> None:
+        """Switch the workspace (like VS Code's File > Open Folder). Starts a new conversation."""
+        target = Path(path).expanduser().resolve()
+        if not target.is_dir():
+            raise ToolError(f"not a folder: {path}")
+        if not self.busy.acquire(blocking=False):
+            raise ToolError("wait for the agent to finish before opening another folder")
+        try:
+            self._set_root(target)
+        finally:
+            self.busy.release()
+
+    @staticmethod
+    def browse(path: str = "") -> dict[str, Any]:
+        """Sub-folders of a folder, for the Open Folder dialog."""
+        home = Path.home()
+        base = Path(path).expanduser().resolve() if path else (home / "Desktop" if (home / "Desktop").is_dir() else home)
+        if not base.is_dir():
+            raise ToolError(f"not a folder: {path}")
+        dirs = []
+        try:
+            for p in base.iterdir():
+                if p.name.startswith(".") or not p.is_dir():
+                    continue
+                dirs.append({"name": p.name, "path": str(p)})
+        except PermissionError:
+            raise ToolError(f"no permission to read {base}")
+        dirs.sort(key=lambda d: d["name"].lower())
+        places = [{"name": n, "path": str(home / n)} for n in ("Desktop", "Documents", "Downloads") if (home / n).is_dir()]
+        places.insert(0, {"name": "Home", "path": str(home)})
+        return {"path": str(base), "parent": str(base.parent) if base.parent != base else None,
+                "dirs": dirs, "places": places}
 
     # ---- agent wiring ----
     def _provider(self, spec: str | None):
@@ -248,6 +286,8 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._json(200, state.tree(q.get("path", "")))
                 if url.path == "/api/file":
                     return self._json(200, state.read(q.get("path", "")))
+                if url.path == "/api/browse":
+                    return self._json(200, state.browse(q.get("path", "")))
             except ToolError as e:
                 return self._json(400, {"error": str(e)})
             self._json(404, {"error": "not found"})
@@ -283,6 +323,9 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     if data.get("mode") not in MODES:
                         return self._json(400, {"error": f"mode must be one of {MODES}"})
                     state.permissions.mode = data["mode"]
+                    return self._json(200, state.info())
+                if path == "/api/open":
+                    state.open_folder(data.get("path", ""))
                     return self._json(200, state.info())
                 if path == "/api/undo":
                     return self._json(200, {"restored": state.ctx.file_state.undo()})

@@ -49,10 +49,15 @@ def _ignored(rel: str, name: str, pats: list[str]) -> bool:
     return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p) for p in pats)
 
 
-def _walk_files(root: Path) -> list[str]:
+MAX_WALK_FILES = 50_000  # outside git, stop walking huge folders (e.g. a whole Desktop)
+
+
+def _walk_files(root: Path, limit: int = MAX_WALK_FILES) -> list[str]:
     pats = _gitignore_patterns(root)
     out: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
+        if len(out) >= limit:
+            break
         rel_dir = os.path.relpath(dirpath, root)
         rel_dir = "" if rel_dir == "." else rel_dir
         dirnames[:] = sorted(
