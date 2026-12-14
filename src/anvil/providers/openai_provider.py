@@ -59,8 +59,32 @@ def to_openai_tools(tools: list[ToolSpec]) -> list[dict[str, Any]]:
     ]
 
 
-MAX_RATE_LIMIT_WAITS = 6
 MAX_BAD_GENERATIONS = 3
+MAX_SERVER_ERRORS = 3  # 5xx or connection drops: retried with backoff
+MAX_SINGLE_WAIT = 600.0  # a limit that resets later than this (e.g. a daily quota) is reported, not waited out
+MAX_TOTAL_WAIT = 1800.0  # never stall one call for more than 30 minutes in all
+
+
+def env_float(name: str, default: float) -> float:
+    try:
+        return max(float(os.environ.get(name, default)), 0.0)
+    except ValueError:
+        return default
+
+
+def format_wait(seconds: float) -> str:
+    if seconds < 90:
+        return f"{seconds:.0f}s"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+def is_transient(e: Exception) -> bool:
+    status = getattr(e, "status_code", None)
+    if status is not None:
+        return status >= 500
+    return type(e).__name__ in ("APIConnectionError", "APITimeoutError", "ConnectionError", "TimeoutError")
 
 
 def is_bad_generation(e: Exception) -> bool:
@@ -73,7 +97,7 @@ def is_bad_generation(e: Exception) -> bool:
 
 
 def retry_delay(headers: Any, attempt: int) -> float:
-    """Seconds to wait after a 429, from retry-after or x-ratelimit-reset-* headers."""
+    """Seconds to wait after a 429, from retry-after or x-ratelimit-reset-* headers (else exponential backoff)."""
     def get_h(name: str) -> str | None:
         try:
             return headers.get(name)
@@ -82,18 +106,21 @@ def retry_delay(headers: Any, attempt: int) -> float:
     ra = get_h("retry-after")
     if ra:
         try:
-            return min(float(ra), 120.0)
+            return max(float(ra), 0.5)
         except ValueError:
             pass
-    for name in ("x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"):
+    # the request limit binds only when it is used up; otherwise the (short) token reset is the one that matters
+    names = ["x-ratelimit-reset-tokens"]
+    if get_h("x-ratelimit-remaining-requests") == "0" or not get_h("x-ratelimit-reset-tokens"):
+        names.insert(0, "x-ratelimit-reset-requests")
+    for name in names:
         val = get_h(name)
         if val:
             m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?(?:([\d.]+)ms)?", val.strip())
             if m and any(m.groups()):
                 h, mi, sec, ms = m.groups()
                 total = int(h or 0) * 3600 + int(mi or 0) * 60 + float(sec or 0) + float(ms or 0) / 1000
-                if total <= 120:
-                    return max(total, 0.5)
+                return max(total, 0.5)
     return min(2.0 ** attempt, 60.0)
 
 
@@ -114,6 +141,8 @@ class OpenAIProvider(Provider):
     default_model = "gpt-6-astra"
     env_key = "OPENAI_API_KEY"
     base_url: str | None = None
+    min_interval = 0.0  # seconds between the start of consecutive API calls
+    _last_call = 0.0
 
     def _make_client(self) -> Any:
         from openai import OpenAI
@@ -121,7 +150,7 @@ class OpenAIProvider(Provider):
         key = os.environ.get(self.env_key)
         if not key:
             raise ProviderError(f"{self.env_key} is not set")
-        return OpenAI(api_key=key, base_url=self.base_url, max_retries=1)
+        return OpenAI(api_key=key, base_url=self.base_url, max_retries=0)  # retries are ours: paced and visible
 
     def build_params(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -137,8 +166,10 @@ class OpenAIProvider(Provider):
 
     def complete(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> Response:
         params = self.build_params(system, messages, tools)
-        bad_generations = 0
-        for attempt in range(MAX_RATE_LIMIT_WAITS + MAX_BAD_GENERATIONS + 1):
+        bad_generations = server_errors = attempt = 0
+        waited = 0.0
+        while True:
+            self._pace()
             try:
                 stream = self.client.chat.completions.create(**params)
                 return self.consume(stream)
@@ -147,19 +178,37 @@ class OpenAIProvider(Provider):
                     bad_generations += 1  # the model emitted a malformed tool call; sampling again usually works
                     self._notice(f"{self.name}: model produced a malformed tool call; retrying")
                     continue
-                if getattr(e, "status_code", None) != 429 or attempt == MAX_RATE_LIMIT_WAITS:
+                if is_transient(e) and server_errors < MAX_SERVER_ERRORS:
+                    server_errors += 1
+                    wait = min(2.0 ** server_errors, 30.0)
+                    self._notice(f"{self.name}: {getattr(e, 'status_code', None) or 'connection'} error; retrying in {wait:.0f}s")
+                    self.sleep(wait)
+                    continue
+                if getattr(e, "status_code", None) != 429:
                     raise
                 headers = getattr(getattr(e, "response", None), "headers", {}) or {}
                 wait = retry_delay(headers, attempt)
-                remaining = headers.get("x-ratelimit-remaining-requests") if hasattr(headers, "get") else None
-                note = f"{self.name} rate limit hit; waiting {wait:.0f}s and retrying"
-                if remaining == "0":
-                    note = f"{self.name} request quota used up ({headers.get('x-ratelimit-reset-requests', '?')} until reset)"
-                    self._notice(note)
-                    raise
-                self._notice(note)
+                attempt += 1
+                if wait > MAX_SINGLE_WAIT or waited + wait > MAX_TOTAL_WAIT:
+                    msg = (f"{self.name} rate limit: the quota resets in {format_wait(wait)}; "
+                           "switch model (e.g. another Groq model or ollama) with /model or the model box")
+                    self._notice(msg)
+                    raise ProviderError(msg) from e
+                self._notice(f"{self.name} rate limit reached; waiting {format_wait(wait)}, then continuing")
                 self.sleep(wait)
-        raise RuntimeError("unreachable")
+                waited += wait
+
+    def _pace(self) -> None:
+        """Keep at least `min_interval` seconds between the starts of consecutive calls."""
+        if self.min_interval > 0:
+            gap = self._last_call + self.min_interval - self.clock()
+            if gap > 0:
+                self.sleep(gap)
+        self._last_call = self.clock()
+
+    @staticmethod
+    def clock() -> float:
+        return time.monotonic()
 
     @staticmethod
     def sleep(seconds: float) -> None:
@@ -221,3 +270,8 @@ class GroqProvider(OpenAIProvider):
     default_model = "openai/gpt-oss-120b"
     env_key = "GROQ_API_KEY"
     base_url = "https://api.groq.com/openai/v1"
+
+    def __init__(self, *args: Any, **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        # Groq's free tier allows few tokens per minute: space calls out (config "groq_min_interval")
+        self.min_interval = env_float("ANVIL_GROQ_MIN_INTERVAL", 0.5)

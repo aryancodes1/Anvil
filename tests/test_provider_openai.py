@@ -116,10 +116,16 @@ from anvil.providers.openai_provider import retry_delay
 
 def test_retry_delay_parsing():
     assert retry_delay({"retry-after": "7"}, 0) == 7.0
+    assert retry_delay({"retry-after": "900"}, 0) == 900.0
     assert retry_delay({"x-ratelimit-reset-tokens": "57.375s"}, 0) == 57.375
     assert retry_delay({"x-ratelimit-reset-tokens": "1m2s"}, 0) == 62.0
     assert retry_delay({"x-ratelimit-reset-tokens": "250ms"}, 0) == 0.5
-    assert retry_delay({"x-ratelimit-reset-requests": "6h57m36s"}, 3) == 8.0  # too long: fall back to backoff
+    assert retry_delay({"x-ratelimit-reset-requests": "6h57m36s"}, 3) == 25056.0
+    # requests left: the token window is what to wait for, not the daily request window
+    assert retry_delay({"x-ratelimit-reset-requests": "6h", "x-ratelimit-remaining-requests": "40",
+                        "x-ratelimit-reset-tokens": "12s"}, 0) == 12.0
+    assert retry_delay({"x-ratelimit-reset-requests": "6h", "x-ratelimit-remaining-requests": "0",
+                        "x-ratelimit-reset-tokens": "12s"}, 0) == 21600.0
     assert retry_delay({}, 2) == 4.0
 
 
@@ -159,21 +165,91 @@ def test_rate_limit_waits_with_notice_then_succeeds():
     assert p.sleeps == [3.0, 3.0] and "rate limit" in p.notices[0]
 
 
-def test_request_quota_exhausted_raises_with_notice():
+def test_keeps_waiting_through_many_rate_limits_then_continues():
+    p = flaky_provider(12, {"x-ratelimit-reset-tokens": "20s"})
+    assert p.complete("s", [], []).message.content == "ok"
+    assert p.sleeps == [20.0] * 12 and len(p.notices) == 12 and "continuing" in p.notices[0]
+
+
+def test_rate_limit_without_headers_backs_off():
+    p = flaky_provider(3, {})
+    assert p.complete("s", [], []).message.content == "ok"
+    assert p.sleeps == [1.0, 2.0, 4.0]
+
+
+def test_long_quota_reset_is_reported_not_waited_out():
     p = flaky_provider(1, {"x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "6h"})
-    with pytest.raises(RateLimited):
+    with pytest.raises(ProviderError, match="resets in 6.0 h"):
         p.complete("s", [], [])
-    assert "quota used up" in p.notices[0] and p.sleeps == []
+    assert "switch model" in p.notices[0] and p.sleeps == []
+
+
+def test_total_wait_is_capped():
+    p = flaky_provider(100, {"retry-after": "500"})
+    with pytest.raises(ProviderError, match="rate limit"):
+        p.complete("s", [], [])
+    assert sum(p.sleeps) <= 1800
+
+
+def test_server_errors_are_retried_with_backoff():
+    class Overloaded(Exception):
+        status_code = 503
+
+    calls = []
+
+    def create(**kw):
+        calls.append(1)
+        if len(calls) <= 2:
+            raise Overloaded("over capacity")
+        return iter([chunk("ok", finish="stop")])
+
+    p = flaky_provider(0, {})
+    p.client.chat.completions.create = create
+    assert p.complete("s", [], []).message.content == "ok"
+    assert p.sleeps == [2.0, 4.0] and "503" in p.notices[0]
+
+
+def test_groq_spaces_calls_at_least_half_a_second(monkeypatch):
+    monkeypatch.delenv("ANVIL_GROQ_MIN_INTERVAL", raising=False)
+    now = [100.0]
+    client = FakeClient([[chunk("a", finish="stop")], [chunk("b", finish="stop")], [chunk("c", finish="stop")]])
+    p = GroqProvider(client=client)
+    assert p.min_interval == 0.5
+    p.clock = lambda: now[0]
+    p.sleeps = []
+
+    def sleep(s):
+        p.sleeps.append(s)
+        now[0] += s
+
+    p.sleep = sleep
+    p.complete("s", [], [])
+    now[0] += 0.2  # the next call comes 0.2 s later: wait the remaining 0.3 s
+    p.complete("s", [], [])
+    now[0] += 2.0  # plenty of time has passed: no wait
+    p.complete("s", [], [])
+    assert p.sleeps == [pytest.approx(0.3)]
+    monkeypatch.setenv("ANVIL_GROQ_MIN_INTERVAL", "1.5")
+    assert GroqProvider(client=client).min_interval == 1.5
+    assert OpenAIProvider(client=client).min_interval == 0.0
 
 
 def test_other_errors_are_not_retried():
     class Boom(Exception):
+        status_code = 401
+
+    class Down(Exception):
         status_code = 500
 
     client = FakeClient([])
     client.chat.completions.create = lambda **kw: (_ for _ in ()).throw(Boom())
     with pytest.raises(Boom):
         OpenAIProvider(client=client).complete("s", [], [])
+    client.chat.completions.create = lambda **kw: (_ for _ in ()).throw(Down())
+    p = OpenAIProvider(client=client)
+    p.sleep = lambda s: None
+    with pytest.raises(Down):  # 5xx: retried a few times, then raised
+        p.complete("s", [], [])
 
 
 def test_malformed_tool_call_is_resampled():

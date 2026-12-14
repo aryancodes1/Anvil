@@ -37,6 +37,12 @@ def color(text: str, code: str, enabled: bool) -> str:
     return f"\033[{code}m{text}\033[0m" if enabled else text
 
 
+def apply_env_config(cfg: dict[str, Any]) -> None:
+    """Config keys that providers read from the environment (an exported variable still wins)."""
+    if "groq_min_interval" in cfg:
+        os.environ.setdefault("ANVIL_GROQ_MIN_INTERVAL", str(cfg["groq_min_interval"]))
+
+
 def load_config(root: Path) -> dict[str, Any]:
     """Merge ~/.config/anvil/config.json then <root>/.anvil/config.json."""
     cfg: dict[str, Any] = {}
@@ -76,6 +82,7 @@ class App:
         self.root = Path(args.cwd).resolve()
         load_env(self.root)
         self.cfg = load_config(self.root)
+        apply_env_config(self.cfg)
         self.use_color = not args.no_color and out.isatty() and "NO_COLOR" not in os.environ
         mode = args.mode or self.cfg.get("mode", "ask")
         if args.prompt and mode == "ask" and not sys.stdin.isatty():
@@ -290,6 +297,7 @@ def run_ui(args: argparse.Namespace) -> int:
     root = Path(args.cwd).resolve()
     load_env(root)
     cfg = load_config(root)
+    apply_env_config(cfg)
     state = UIState(root, model=args.model or cfg.get("model"), mode=args.mode or cfg.get("mode", "ask"),
                     compact_at=args.compact_at or cfg.get("compact_at", 120_000),
                     verify_rounds=cfg.get("verify_rounds", 3))

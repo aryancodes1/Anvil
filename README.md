@@ -78,8 +78,12 @@ Optional `.anvil/config.json` in a project (or `~/.config/anvil/config.json`):
 
 ```json
 {"model": "anthropic:claude-opus-5-5", "mode": "ask", "effort": "high", "compact_at": 120000, "max_steps": 60,
- "verify": ["pytest -q"], "verify_rounds": 3}
+ "verify": ["pytest -q"], "verify_rounds": 3, "groq_min_interval": 0.5}
 ```
+
+On Groq, calls are spaced at least `groq_min_interval` seconds apart (default 0.5). A rate limit
+is waited out (Retry-After or the reset headers) and the same call is retried, so the task carries on;
+only a quota that resets more than 10 minutes later stops the call, with a hint to switch model.
 
 Anvil also reads `AGENTS.md`, `CLAUDE.md` or `ANVIL.md` from the project root as instructions.
 
