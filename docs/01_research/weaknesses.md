@@ -18,6 +18,8 @@ come from context selection and harness design, not raw model ability.
 | 11 | Hung commands | A dev server blocks the agent forever | Per-command timeout; whole process group killed | `tools/bash.py` |
 | 12 | Lost work on crash | Session state only in memory | Append-only JSONL sessions; `--resume`; dangling tool calls repaired on load | `session.py` |
 | 13 | Unverified "done" | Agent says it is done without running tests, or makes tests pass by skipping or deleting asserts | Plan shown as a checklist; harness detects the project's checks and runs them itself before the agent may finish; failures loop back (capped); weakened tests flagged | `verify.py`, `tools/workflow.py`, `agent.py` |
+| 14 | Approve-before-you-see edits | Approval prompts show a summary, not the result; reviewing in a side file breaks flow | Edits land in the real file and show as an inline diff in the open tab; Keep or Undo per file, and the agent is told what was undone | `ui/server.py`, `ui/static/index.html` |
+| 15 | Cloud-only models | No offline use; code leaves the machine | Ollama provider with a large context window and a text tool-call fallback | `providers/ollama_provider.py` |
 
 ## Sources
 

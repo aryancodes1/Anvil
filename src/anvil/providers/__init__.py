@@ -2,18 +2,20 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .anthropic_provider import AnthropicProvider
 from .base import Provider, ProviderError, ToolSpec
+from .ollama_provider import OllamaProvider, list_models
 from .openai_provider import GroqProvider, OpenAIProvider
 
 PROVIDERS: dict[str, type[Provider]] = {
     "anthropic": AnthropicProvider,
     "openai": OpenAIProvider,
     "groq": GroqProvider,
+    "ollama": OllamaProvider,
 }
-ALIASES = {"claude": "anthropic", "gpt": "openai"}
+ALIASES = {"claude": "anthropic", "gpt": "openai", "local": "ollama"}
 
 
 def parse_spec(spec: str) -> tuple[str, str | None]:
@@ -25,12 +27,16 @@ def parse_spec(spec: str) -> tuple[str, str | None]:
     return name, (model.strip() or None)
 
 
-def detect_default(env: Mapping[str, str] | None = None) -> str:
-    """First provider whose API key is present (Anthropic, then OpenAI, then Groq)."""
+def detect_default(env: Mapping[str, str] | None = None, local_models: Callable[[], list[str]] | None = None) -> str:
+    """First provider with an API key (Anthropic, OpenAI, Groq); else a running Ollama; else Anthropic."""
     env = os.environ if env is None else env
     for name, cls in PROVIDERS.items():
-        if env.get(cls.env_key):
+        if name != "ollama" and env.get(cls.env_key):
             return name
+    models = (local_models or list_models)()
+    if models:
+        preferred = [m for m in models if "coder" in m] or models
+        return "ollama:" + preferred[0]
     return "anthropic"  # the SDK can still find an `ant auth login` profile
 
 
@@ -39,4 +45,4 @@ def make_provider(spec: str | None = None, **kw: Any) -> Provider:
     return PROVIDERS[name](model=model, **kw)
 
 
-__all__ = ["PROVIDERS", "Provider", "ProviderError", "ToolSpec", "make_provider", "parse_spec", "detect_default"]
+__all__ = ["PROVIDERS", "list_models", "Provider", "ProviderError", "ToolSpec", "make_provider", "parse_spec", "detect_default"]

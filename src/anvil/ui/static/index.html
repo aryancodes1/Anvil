@@ -97,6 +97,22 @@
   .tool .out { display: none; margin-top: 4px; color: #9d9d9d; white-space: pre-wrap; max-height: 260px; overflow: auto;
     background: #1a1a1a; padding: 6px; border-radius: 3px; }
   .tool.open .out { display: block; }
+  #review-bar { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); white-space: nowrap; z-index: 5; display: none; align-items: center; gap: 8px;
+    background: #252526; border: 1px solid var(--accent); border-radius: 6px; padding: 5px 8px; font-size: 12px; box-shadow: 0 4px 14px #0008; }
+  #review-bar .stat-add { color: #89d185; } #review-bar .stat-del { color: #f48771; }
+  #review-bar button { border: 0; border-radius: 3px; padding: 3px 10px; background: #3a3d41; color: #ddd; }
+  #review-bar button.keep { background: var(--accent); color: #fff; }
+  #review-bar .nav { font-size: 11px; color: var(--muted); }
+  .line-added { background: rgba(80, 160, 80, 0.22); }
+  .gutter-added { border-left: 3px solid #4ec04e; }
+  .removed-zone { background: rgba(200, 60, 60, 0.20); color: #d7a0a0; font: 13px var(--mono); white-space: pre; overflow: hidden;
+    text-decoration: line-through; text-decoration-color: rgba(244,135,113,.5); padding-left: 4px; }
+  .tab.review span:nth-child(2)::after { content: " ●"; color: #89d185; font-size: 10px; }
+  .rcard { border: 1px solid var(--accent); border-radius: 6px; padding: 8px 10px; background: #1b2733; flex: none; }
+  .rcard .f { display: flex; gap: 6px; align-items: center; margin-top: 4px; font: 12px var(--mono); }
+  .rcard .f a { cursor: pointer; flex: 1; color: var(--accent); }
+  .rcard button { border: 0; border-radius: 3px; padding: 2px 8px; background: #3a3d41; color: #ddd; font-size: 11px; }
+  .rcard button.keep { background: var(--accent); color: #fff; }
   .perm { border: 1px solid var(--yellow); border-radius: 6px; padding: 8px 10px; background: #2f2a1a; }
   .perm .what { font: 12px var(--mono); white-space: pre-wrap; margin: 6px 0 8px; max-height: 160px; overflow: auto; }
   .perm button { border: 0; border-radius: 2px; padding: 4px 10px; margin-right: 6px; background: #3a3d41; }
@@ -179,6 +195,9 @@
     <div id="editor-wrap">
       <div id="editor"></div>
       <textarea id="fallback" spellcheck="false"></textarea>
+      <div id="review-bar"><span id="review-label"></span><span class="nav" id="review-nav"></span>
+        <button id="review-undo" title="Restore this file to how it was before the agent changed it">Undo</button>
+        <button id="review-keep" class="keep" title="Accept the agent's changes to this file">Keep</button></div>
       <div id="welcome"><div class="big">Anvil</div>
         <div class="keys">Open Folder… (⌘O) to pick any project<br>Open a file from the Explorer<br>⌘S / Ctrl+S save · ⌘J / Ctrl+J toggle terminal<br>Ask the agent on the right</div></div>
     </div>
@@ -202,6 +221,7 @@
         <option value="groq:openai/gpt-oss-20b"><option value="groq:openai/gpt-oss-120b">
         <option value="anthropic:claude-opus-5-5"><option value="anthropic:claude-sonnet-5-5"><option value="anthropic:claude-haiku-5-5">
         <option value="openai:gpt-6-astra">
+        <option value="ollama:qwen2.5-coder">
       </datalist>
       <select id="mode" title="Permission mode"></select>
     </div>
@@ -230,7 +250,7 @@
 <script>
 const TOKEN = "__ANVIL_TOKEN__";
 const $ = (id) => document.getElementById(id);
-const state = { tabs: [], active: null, open: new Set([""]), monaco: null, editor: null, busy: false,
+const state = { reviews: {}, decorations: null, zones: [], tabs: [], active: null, open: new Set([""]), monaco: null, editor: null, busy: false,
                 termHistory: [], termIdx: 0 };
 
 async function api(path, opts = {}) {
@@ -256,6 +276,10 @@ async function loadInfo() {
   $("title-text").textContent = info.name + " — Anvil";
   $("model").value = info.model;
   $("st-model").textContent = info.model;
+  const dl = $("models");
+  for (const m of info.local_models || []) {
+    if (![...dl.options].some((o) => o.value === "ollama:" + m)) { const o = document.createElement("option"); o.value = "ollama:" + m; o.label = "local · offline"; dl.prepend(o); }
+  }
   const v = info.verified === true ? "✓ verified" : info.verified === false ? "⚠ unverified changes" : "";
   $("st-checks").textContent = (info.checks.length ? "checks: " + info.checks.map((c) => c.name).join(", ") : "no checks detected") + (v ? " · " + v : "");
   $("st-checks").title = info.checks.map((c) => c.command).join("\n");
@@ -345,7 +369,7 @@ async function openFile(path, { reload = false } = {}) {
       if (tab.model) tab.model.setValue(data.content);
       else {
         tab.model = state.monaco.editor.createModel(data.content, undefined, state.monaco.Uri.file("/" + path));
-        tab.model.onDidChangeContent(() => markDirty(tab, tab.model.getValue() !== tab.saved));
+        tab.model.onDidChangeContent(() => { markDirty(tab, tab.model.getValue() !== tab.saved); if (tab.path === state.active && state.reviews[tab.path]) scheduleReview(); });
       }
     } else tab.text = data.content;
     markDirty(tab, false);
@@ -365,6 +389,7 @@ function activate(path) {
   }
   document.querySelectorAll(".node").forEach((n) => n.classList.toggle("active", n.dataset.path === path));
   renderTabs();
+  showReview();
 }
 function renderTabs() {
   const bar = $("tabs");
@@ -372,7 +397,7 @@ function renderTabs() {
   for (const t of state.tabs) {
     const el = document.createElement("div");
     const name = t.path.split("/").pop();
-    el.className = "tab" + (t.path === state.active ? " active" : "") + (t.dirty ? " dirty" : "");
+    el.className = "tab" + (t.path === state.active ? " active" : "") + (t.dirty ? " dirty" : "") + (state.reviews[t.path] ? " review" : "");
     el.title = t.path;
     el.innerHTML = `${fileIcon(name)}<span>${esc(name)}</span><span class="x"><span>×</span></span>`;
     el.onclick = () => activate(t.path);
@@ -402,6 +427,109 @@ async function refreshAfterAgentEdit() {
   await renderTree();
   for (const t of state.tabs) if (!t.dirty) await openFile(t.path, { reload: true });
   if (state.active) activate(state.active);
+}
+
+/* ---------- live edit review (Keep / Undo) ---------- */
+function lineDiff(a, b) {
+  // returns {added: [new line numbers], removed: [{after: new line number, lines: [...]}], add, del}
+  let p = 0; while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let sa = a.length, sb = b.length; while (sa > p && sb > p && a[sa - 1] === b[sb - 1]) { sa--; sb--; }
+  const A = a.slice(p, sa), B = b.slice(p, sb), ops = [];
+  if (A.length * B.length > 4e6) { A.forEach((l) => ops.push(["-", l])); B.forEach((l) => ops.push(["+", l])); }
+  else {
+    const n = A.length, m = B.length, L = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+    let i = 0, j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && A[i] === B[j]) { ops.push(["=", A[i]]); i++; j++; }
+      else if (j < m && (i >= n || L[i][j + 1] >= L[i + 1][j])) { ops.push(["+", B[j]]); j++; }
+      else { ops.push(["-", A[i]]); i++; }
+    }
+  }
+  const added = [], removed = []; let line = p, add = 0, del = 0, block = null;
+  for (const [op, text] of ops) {
+    if (op === "=") { line++; block = null; }
+    else if (op === "+") { line++; added.push(line); add++; block = null; }
+    else { if (!block) { block = { after: line, lines: [] }; removed.push(block); } block.lines.push(text); del++; }
+  }
+  return { added, removed, add, del };
+}
+let reviewTimer = null;
+function scheduleReview() { clearTimeout(reviewTimer); reviewTimer = setTimeout(showReview, 250); }
+function clearDecorations() {
+  if (!state.editor) return;
+  if (state.decorations) state.decorations.clear();
+  state.editor.changeViewZones((acc) => { state.zones.forEach((z) => acc.removeZone(z)); });
+  state.zones = [];
+}
+function showReview() {
+  const tab = activeTab(), r = tab && state.reviews[tab.path], bar = $("review-bar");
+  clearDecorations();
+  if (!r) { bar.style.display = "none"; return; }
+  const current = tab.model ? tab.model.getValue() : tab.text;
+  const d = lineDiff(r.new ? [] : r.original.split("\n"), current.split("\n"));
+  $("review-label").innerHTML = `Anvil ${r.new ? "created" : "edited"} this file <span class="stat-add">+${d.add}</span> <span class="stat-del">−${d.del}</span>`;
+  const pending = Object.keys(state.reviews).length;
+  $("review-nav").textContent = pending > 1 ? `(${pending} files to review)` : "";
+  bar.style.display = "flex";
+  if (!state.monaco || !tab.model) return;
+  const m = state.monaco;
+  state.decorations = state.editor.createDecorationsCollection(d.added.map((ln) => ({
+    range: new m.Range(ln, 1, ln, 1), options: { isWholeLine: true, className: "line-added", linesDecorationsClassName: "gutter-added" } })));
+  state.editor.changeViewZones((acc) => {
+    for (const blk of d.removed.slice(0, 200)) {
+      const node = document.createElement("div");
+      node.className = "removed-zone";
+      node.textContent = blk.lines.join("\n");
+      state.zones.push(acc.addZone({ afterLineNumber: blk.after, heightInLines: blk.lines.length, domNode: node }));
+    }
+  });
+  if (d.added.length) state.editor.revealLineInCenterIfOutsideViewport(d.added[0]);
+}
+async function onFileChanged(ev) {
+  state.reviews[ev.path] = { original: ev.original, new: ev.new };
+  const tab = state.tabs.find((t) => t.path === ev.path);
+  if (ev.deleted) { if (tab && !tab.dirty) closeTab(ev.path); renderTree(); renderReviewCard(); return; }
+  if (tab && tab.dirty) addMsg("notice", `${ev.path} changed on disk while you had unsaved edits; your tab was left as is.`);
+  else await openFile(ev.path, { reload: true });
+  renderTree(); renderTabs(); showReview(); renderReviewCard();
+}
+async function reviewFile(path, action) {
+  try { await api("/api/review", { method: "POST", body: JSON.stringify({ path, action }) }); }
+  catch (e) { addMsg("error", e.message); return; }
+  const r = state.reviews[path];
+  delete state.reviews[path];
+  if (action === "undo") {
+    if (r && r.new) closeTab(path);
+    else if (state.tabs.some((t) => t.path === path)) await openFile(path, { reload: true });
+    renderTree();
+    addMsg("notice", `Undid the agent's changes to ${path}.`);
+  }
+  renderTabs(); showReview(); renderReviewCard();
+  const next = Object.keys(state.reviews)[0];
+  if (next && state.active === path && action === "keep") openFile(next);
+}
+function renderReviewCard() {
+  let card = $("review-card");
+  const paths = Object.keys(state.reviews);
+  if (!paths.length) { if (card) card.remove(); return; }
+  if (!card) { card = document.createElement("div"); card.id = "review-card"; card.className = "rcard"; }
+  card.innerHTML = `<b>Review changes</b> <span style="color:var(--muted)">(written to your files; keep or undo each)</span>
+    ${paths.map((p) => `<div class="f"><a data-p="${esc(p)}">${esc(p)}</a><button data-p="${esc(p)}" data-a="undo">Undo</button><button class="keep" data-p="${esc(p)}" data-a="keep">Keep</button></div>`).join("")}
+    ${paths.length > 1 ? '<div class="f"><span style="flex:1"></span><button data-a="undo-all">Undo all</button><button class="keep" data-a="keep-all">Keep all</button></div>' : ""}`;
+  card.querySelectorAll("a").forEach((a) => a.onclick = () => openFile(a.dataset.p));
+  card.querySelectorAll("button").forEach((b) => b.onclick = async () => {
+    if (b.dataset.a.endsWith("-all")) { for (const p of Object.keys(state.reviews)) await reviewFile(p, b.dataset.a.split("-")[0]); }
+    else await reviewFile(b.dataset.p, b.dataset.a);
+  });
+  $("messages").appendChild(card); scrollChat();
+}
+$("review-keep").onclick = () => state.active && reviewFile(state.active, "keep");
+$("review-undo").onclick = () => state.active && reviewFile(state.active, "undo");
+async function loadReviews() {
+  try { const r = await api("/api/reviews"); for (const e of r.reviews) state.reviews[e.path] = { original: e.original, new: e.new }; }
+  catch (e) { return; }
+  renderTabs(); showReview(); if (Object.keys(state.reviews).length) renderReviewCard();
 }
 
 /* ---------- terminal ---------- */
@@ -476,6 +604,8 @@ async function sendChat() {
         card.className = "msg notice";
       });
       $("messages").appendChild(card); scrollChat();
+    } else if (ev.type === "file_changed") {
+      onFileChanged(ev);
     } else if (ev.type === "plan") {
       renderPlan(ev.steps);
     } else if (ev.type === "verify_start") {
@@ -556,6 +686,7 @@ async function openFolder(path) {
   catch (e) { $("pk-err").textContent = e.message; return; }
   hidePicker();
   for (const t of state.tabs) if (t.model) t.model.dispose();
+  state.reviews = {}; renderReviewCard();
   state.tabs = []; state.open = new Set([""]); activate(null);
   $("messages").innerHTML = ""; renderPlan([]); $("term").innerHTML = ""; $("term-prompt").textContent = "$";
   await loadInfo(); renderTree();
@@ -642,7 +773,7 @@ $("collapse").onclick = () => { state.open = new Set([""]); renderTree(); };
 $("focus-chat").onclick = () => $("prompt").focus();
 $("model").onchange = async () => { try { await api("/api/model", { method: "POST", body: JSON.stringify({ spec: $("model").value }) }); addMsg("notice", "model: " + $("model").value); } catch (e) { addMsg("error", e.message); } loadInfo(); };
 $("mode").onchange = async () => { await api("/api/mode", { method: "POST", body: JSON.stringify({ mode: $("mode").value }) }); addMsg("notice", "permission mode: " + $("mode").value); };
-$("undo").onclick = async () => { const r = await api("/api/undo", { method: "POST" }); addMsg("notice", r.restored ? "restored " + r.restored : "nothing to undo"); if (r.restored) refreshAfterAgentEdit(); };
+$("undo").onclick = async () => { const r = await api("/api/undo", { method: "POST" }); addMsg("notice", r.restored ? "restored " + r.restored : "nothing to undo"); if (r.restored) { await refreshAfterAgentEdit(); state.reviews = {}; await loadReviews(); renderReviewCard(); } };
 $("new-chat").onclick = async () => { if (state.busy) return; await api("/api/clear", { method: "POST" }); $("messages").innerHTML = ""; renderPlan([]); addMsg("notice", "new conversation"); };
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveActive(); }
@@ -661,6 +792,7 @@ window.addEventListener("beforeunload", (e) => { if (state.tabs.some((t) => t.di
   addMsg("notice", "Anvil is ready. Ask it to build, fix or explain something in this project.");
   await initEditor();
   activate(null);
+  loadReviews();
 })();
 </script>
 </body>

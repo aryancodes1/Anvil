@@ -56,3 +56,14 @@ def test_modes():
     assert "read-only" in Permissions("readonly").check_tool("write_file", "x")
     with pytest.raises(ValueError):
         Permissions("yolo")
+
+
+def test_live_edits_allow_file_tools_but_not_shell():
+    from anvil.permissions import Permissions
+    asked = []
+    p = Permissions("ask", ask=lambda t, s: asked.append(t) or "no", live_edits=True)
+    assert p.check_tool("edit_file", "a.py") == "allow" and p.check_tool("write_file", "b.py") == "allow"
+    assert p.check_tool("bash", "x", {"command": "make deploy"}) == "user declined" and asked == ["bash"]
+    p.mode = "readonly"
+    assert p.check_tool("edit_file", "a.py").startswith("read-only")
+    assert Permissions("ask", ask=lambda t, s: "no").check_tool("edit_file", "a.py") == "user declined"

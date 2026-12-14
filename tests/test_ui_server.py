@@ -102,7 +102,7 @@ def test_chat_streams_text_tools_and_done(ui):
 
 def test_chat_permission_round_trip(ui):
     state, provider, base = ui
-    provider.script = [call("write_file", {"path": "new.txt", "content": "made"}), reply("created")]
+    provider.script = [call("bash", {"command": "echo made > new.txt"}), reply("created")]
     result = {}
 
     def chat():
@@ -119,7 +119,60 @@ def test_chat_permission_round_trip(ui):
     t.join(10)
     kinds = [e["type"] for e in events(result["raw"])]
     assert kinds[0] == "tool_start" and "permission" in kinds and kinds[-1] == "done"
-    assert (state.root / "new.txt").read_text() == "made"
+    assert (state.root / "new.txt").read_text().strip() == "made"
+
+
+def test_live_edits_land_at_once_and_stream_file_changed(ui):
+    state, provider, base = ui
+    (state.root / "a.py").write_text("x = 1\ny = 2\n")
+    provider.script = [call("read_file", {"path": "a.py"}, id="r"),
+                       call("edit_file", {"path": "a.py", "old_string": "y = 2", "new_string": "y = 3"}, id="e1"),
+                       call("edit_file", {"path": "a.py", "old_string": "x = 1", "new_string": "x = 0"}, id="e2"),
+                       call("write_file", {"path": "b.py", "content": "new\n"}, id="w"), reply("done")]
+    evs = events(req(base, "/api/chat", state, "POST", {"text": "edit"})[1])
+    assert "permission" not in [e["type"] for e in evs]  # no Allow prompt: the edit is written, then reviewed
+    changed = [e for e in evs if e["type"] == "file_changed"]
+    assert [e["path"] for e in changed] == ["a.py", "a.py", "b.py"]
+    assert changed[0]["content"] == "x = 1\ny = 3\n" and changed[1]["original"] == "x = 1\ny = 2\n"
+    assert changed[2]["new"] is True
+    assert (state.root / "a.py").read_text() == "x = 0\ny = 3\n"  # real file, not a staging copy
+    assert not list((state.root / ".anvil").rglob("a.py"))
+    pending = json.loads(req(base, "/api/reviews", state)[1])["reviews"]
+    assert {r["path"] for r in pending} == {"a.py", "b.py"}
+
+
+def test_review_keep_and_undo(ui):
+    state, provider, base = ui
+    (state.root / "a.py").write_text("old\n")
+    provider.script = [call("read_file", {"path": "a.py"}, id="r"),
+                       call("edit_file", {"path": "a.py", "old_string": "old", "new_string": "new"}, id="e"),
+                       call("write_file", {"path": "b.py", "content": "b\n"}, id="w"),
+                       call("write_file", {"path": "c.py", "content": "c\n"}, id="w2"), reply("done")]
+    req(base, "/api/chat", state, "POST", {"text": "go"})
+    assert json.loads(req(base, "/api/review", state, "POST", {"path": "a.py", "action": "undo"})[1])["action"] == "undo"
+    assert (state.root / "a.py").read_text() == "old\n"
+    req(base, "/api/review", state, "POST", {"path": "b.py", "action": "undo"})
+    assert not (state.root / "b.py").exists()  # a new file is removed on undo
+    req(base, "/api/review", state, "POST", {"path": "c.py", "action": "keep"})
+    assert (state.root / "c.py").read_text() == "c\n"
+    assert json.loads(req(base, "/api/reviews", state)[1])["reviews"] == []
+    assert json.loads(req(base, "/api/undo", state, "POST")[1])["restored"] is None  # reviewed edits leave /undo
+    status, body = req(base, "/api/review", state, "POST", {"path": "c.py", "action": "keep"})
+    assert status == 400 and "no pending" in body
+    # the agent hears about the undo on its next turn, and must re-read before editing a.py again
+    provider.script = [call("edit_file", {"path": "a.py", "old_string": "old", "new_string": "x"}, id="e3"), reply("ok")]
+    evs = events(req(base, "/api/chat", state, "POST", {"text": "again"})[1])
+    firsts = [r["messages"] for r in provider.requests if any("again" in (m.content or "") for m in r["messages"])]
+    assert any("undid your changes to: a.py, b.py" in (m.content or "") for m in firsts[0])
+    assert [e for e in evs if e["type"] == "tool_end"][0]["is_error"]
+
+
+def test_readonly_mode_still_blocks_live_edits(ui):
+    state, provider, base = ui
+    state.permissions.mode = "readonly"
+    provider.script = [call("write_file", {"path": "z.py", "content": "z"}), reply("no")]
+    evs = events(req(base, "/api/chat", state, "POST", {"text": "go"})[1])
+    assert not (state.root / "z.py").exists() and not [e for e in evs if e["type"] == "file_changed"]
 
 
 def test_chat_rejects_empty_and_concurrent(ui):

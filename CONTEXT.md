@@ -24,16 +24,18 @@ Each step's check is its test file; a step is done when `pytest tests/<file>` pa
 | 15 | API keys from `.env` | `src/anvil/env.py` | `tests/test_env.py` | done |
 | 16 | VS Code-style web UI (`anvil --ui`) | `src/anvil/ui/` | `tests/test_ui_server.py` + browser check | done |
 | 17 | Verification-first: plan tool, check detection, auto-verify gate + fix loop, weakened-test flags | `src/anvil/verify.py`, `src/anvil/tools/workflow.py`, `agent.py` | `tests/test_verify.py`, `tests/test_agent.py` | done (live on Groq `openai/gpt-oss-120b`) |
+| 18 | Ollama offline models (native API, num_ctx, text tool-call fallback) | `src/anvil/providers/ollama_provider.py` | `tests/test_provider_ollama.py` | done (mocked server; live run needs a pulled model) |
+| 19 | Live edits in the UI: real files, inline diff, Keep/Undo per file | `src/anvil/ui/`, `permissions.py` | `tests/test_ui_server.py`, `tests/test_permissions.py` + browser check | done |
 
 ## Next steps (not started)
 
 | # | Step | Why |
 |---|---|---|
-| 18 | Parallel read-only tool calls | faster exploration in big repos |
-| 19 | Sub-agent for wide searches (own context, returns a summary) | keeps the main context clean |
-| 20 | MCP client | plug in external tools |
-| 21 | Tree-sitter symbol extraction (optional dependency) | more accurate than regex for C++/Java |
-| 22 | Eval suite on real repos | measure edit success and cost per task |
+| 20 | Parallel read-only tool calls | faster exploration in big repos |
+| 21 | Sub-agent for wide searches (own context, returns a summary) | keeps the main context clean |
+| 22 | MCP client | plug in external tools |
+| 23 | Tree-sitter symbol extraction (optional dependency) | more accurate than regex for C++/Java |
+| 24 | Eval suite on real repos | measure edit success and cost per task |
 
 ## Check
 

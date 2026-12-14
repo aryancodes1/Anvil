@@ -8,6 +8,7 @@ One job: the code. Each module has one responsibility and one test file.
 | `providers/base.py` | Provider interface, ToolSpec | covered by provider tests |
 | `providers/anthropic_provider.py` | Claude via Anthropic SDK: streaming, caching, thinking, fallbacks | `tests/test_provider_anthropic.py` |
 | `providers/openai_provider.py` | OpenAI + Groq via OpenAI SDK, streamed tool calls | `tests/test_provider_openai.py` |
+| `providers/ollama_provider.py` | local Ollama models: native /api/chat, context size, text tool calls for models without tools | `tests/test_provider_ollama.py` |
 | `providers/__init__.py` | registry, `provider:model` specs, default detection | `tests/test_provider_registry.py` |
 | `permissions.py` | modes, deny list, read-only command detection | `tests/test_permissions.py` |
 | `context.py` | token estimate, output truncation + spill, compaction | `tests/test_context.py` |
@@ -26,7 +27,7 @@ One job: the code. Each module has one responsibility and one test file.
 | `agent.py` | the loop: call model, run tools, compact, detect repeats, verification gate | `tests/test_agent.py` |
 | `cli.py` | REPL, one-shot mode, `--ui`, slash commands, permission prompts | `tests/test_cli.py` |
 | `env.py` | load API keys from `.env` files | `tests/test_env.py` |
-| `ui/server.py` | local web UI API: files, terminal, streamed agent chat, approvals | `tests/test_ui_server.py` |
+| `ui/server.py` | local web UI API: files, terminal, streamed agent chat, approvals, live-edit Keep/Undo | `tests/test_ui_server.py` |
 | `ui/static/index.html` | the VS Code-style page (Monaco editor from CDN, textarea fallback) | browser check |
 
 ## Check

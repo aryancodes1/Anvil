@@ -27,6 +27,7 @@ cd your-project
 anvil                                   # interactive
 anvil -p "add a --json flag to the export command and test it"
 anvil -m groq:openai/gpt-oss-120b       # pick provider:model
+anvil -m ollama:qwen2.5-coder:7b        # offline, local model via Ollama
 anvil -m anthropic:claude-sonnet-5-5 --effort medium
 anvil --mode auto                       # no approval prompts (deny list still applies)
 anvil --resume                          # continue the last session
@@ -34,10 +35,21 @@ anvil --ui                              # VS Code-style UI in your browser
 ```
 
 The UI (`anvil --ui`) has a file explorer, editor tabs (Monaco), a terminal panel and the agent
-chat with Allow/Deny buttons for file changes. It listens on 127.0.0.1 only and every API call
+chat. Agent edits are written straight to your files and open in the editor as an inline diff
+(green added lines, struck-through removed lines); you press Keep or Undo per file, or Keep all /
+Undo all in the chat. Shell commands still ask first in `ask` mode. It listens on 127.0.0.1 only and every API call
 needs a per-launch token.
 
 In the REPL: `/model`, `/mode`, `/cost`, `/compact`, `/undo`, `/verify`, `/index`, `/clear`, `/help`, `/exit`.
+
+## Offline models (Ollama)
+
+Install [Ollama](https://ollama.com), pull a model that supports tools (`ollama pull qwen2.5-coder:7b`),
+then `anvil -m ollama:qwen2.5-coder:7b`. With no cloud key set and Ollama running, Anvil picks a
+local model by itself, and the UI model box lists every installed model. Anvil uses Ollama's native
+API so it can raise the context window (`OLLAMA_NUM_CTX`, default 32768); `OLLAMA_HOST` points it
+at another machine. Models without native tool calling still work: Anvil describes the tools in
+the prompt and parses `<tool_call>` blocks from the reply.
 
 ## Verification first
 

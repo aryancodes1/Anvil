@@ -40,6 +40,9 @@ class FileState:
     def mark(self, path: Path, text: str) -> None:
         self._seen[str(path)] = self.digest(text)
 
+    def forget(self, path: Path) -> None:
+        self._seen.pop(str(path), None)
+
     def was_read(self, path: Path) -> bool:
         return str(path) in self._seen
 

@@ -69,12 +69,17 @@ def is_read_only_command(command: str) -> bool:
     return True
 
 
+LIVE_EDIT_TOOLS = {"edit_file", "write_file"}
+
+
 class Permissions:
-    def __init__(self, mode: str = "ask", ask: AskFn | None = None) -> None:
+    def __init__(self, mode: str = "ask", ask: AskFn | None = None, live_edits: bool = False) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
         self.mode = mode
         self.ask = ask
+        # live_edits: file edits land at once and the user reviews them afterwards (Keep / Undo in the UI)
+        self.live_edits = live_edits
         self.always: set[str] = set()  # tools the user allowed for the rest of the session
 
     def check_bash(self, command: str) -> str:
@@ -96,6 +101,8 @@ class Permissions:
         if self.mode == "readonly":
             return "read-only mode: file changes are disabled"
         if self.mode == "auto" or tool in self.always:
+            return "allow"
+        if self.live_edits and tool in LIVE_EDIT_TOOLS:
             return "allow"
         return self._ask(tool, summary)
 

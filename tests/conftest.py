@@ -43,3 +43,15 @@ def call(name: str, args: dict, id: str = "c1", text: str = "") -> Response:
 @pytest.fixture
 def ctx(tmp_path):
     return ToolContext(root=tmp_path, permissions=Permissions("auto"))
+
+
+@pytest.fixture(autouse=True)
+def _no_local_ollama(monkeypatch):
+    """Tests never talk to a real Ollama, even when one runs on this machine."""
+    import anvil.providers as providers
+    monkeypatch.setattr(providers, "list_models", lambda client=None: [])
+    try:
+        import anvil.ui.server as server
+        monkeypatch.setattr(server, "list_models", lambda client=None: [])
+    except ImportError:
+        pass

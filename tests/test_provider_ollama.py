@@ -1,0 +1,168 @@
+"""Ollama provider: native /api/chat, tools, text-tool fallback. No real Ollama is contacted."""
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from anvil.messages import STOP_END, STOP_MAX, STOP_TOOL, Message, ToolCall
+from anvil.providers import ProviderError, make_provider
+from anvil.providers.base import ToolSpec
+from anvil.providers.ollama_provider import (
+    OllamaClient, OllamaHTTPError, OllamaProvider, list_models, ollama_host,
+    parse_text_tool_calls, to_ollama_messages,
+)
+
+TOOLS = [ToolSpec("read_file", "Read a file", {"type": "object", "properties": {"path": {"type": "string"}}})]
+
+
+class FakeClient:
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.bodies = []
+
+    def chat(self, body):
+        self.bodies.append(json.loads(json.dumps(body)))
+        r = self.replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        yield from r
+
+
+def chunks(text="", tool_calls=None, done_reason="stop"):
+    out = [{"message": {"role": "assistant", "content": c}, "done": False} for c in text.split("|") if c]
+    if tool_calls:
+        out.append({"message": {"role": "assistant", "content": "", "tool_calls": tool_calls}, "done": False})
+    out.append({"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": done_reason,
+                "prompt_eval_count": 120, "eval_count": 7})
+    return out
+
+
+def test_streams_text_and_sets_context_size():
+    seen = []
+    p = OllamaProvider(model="qwen2.5-coder:7b", client=FakeClient(chunks("Hel|lo")), on_text=seen.append, num_ctx=16384)
+    r = p.complete("sys", [Message(role="user", content="hi")], TOOLS)
+    assert r.message.content == "Hello" and seen == ["Hel", "lo"]
+    assert r.stop_reason == STOP_END and r.usage.input_tokens == 120 and r.usage.output_tokens == 7
+    body = p.client.bodies[0]
+    assert body["options"]["num_ctx"] == 16384 and body["model"] == "qwen2.5-coder:7b"
+    assert body["tools"][0]["function"]["name"] == "read_file"
+    assert body["messages"][0] == {"role": "system", "content": "sys"}
+
+
+def test_native_tool_calls_and_length_stop():
+    tc = [{"function": {"name": "read_file", "arguments": {"path": "a.py"}}},
+          {"function": {"name": "read_file", "arguments": "{bad"}}]
+    p = OllamaProvider(client=FakeClient(chunks(tool_calls=tc), chunks("cut", done_reason="length")))
+    r = p.complete("s", [Message(role="user", content="x")], TOOLS)
+    assert r.stop_reason == STOP_TOOL
+    assert r.message.tool_calls[0].arguments == {"path": "a.py"} and r.message.tool_calls[0].parse_error is None
+    assert r.message.tool_calls[1].parse_error
+    assert p.complete("s", [Message(role="user", content="x")], TOOLS).stop_reason == STOP_MAX
+
+
+def test_history_replays_tool_calls_and_results():
+    msgs = [Message(role="user", content="go"),
+            Message(role="assistant", content="", tool_calls=[ToolCall(id="c1", name="read_file", arguments={"path": "a"})]),
+            Message(role="tool", content="data", tool_call_id="c1", is_error=True)]
+    native = to_ollama_messages("s", msgs, text_tools=False)
+    assert native[2]["tool_calls"] == [{"function": {"name": "read_file", "arguments": {"path": "a"}}}]
+    assert native[3] == {"role": "tool", "content": "ERROR: data", "tool_name": "read_file"}
+    text = to_ollama_messages("s", msgs, text_tools=True)
+    assert "<tool_call>" in text[2]["content"] and "tools" not in text[2]
+    assert text[3]["role"] == "user" and '<tool_result name="read_file">' in text[3]["content"]
+
+
+def test_falls_back_to_text_tools_when_model_has_none():
+    notices = []
+    reply = chunks('Let me look.|\n<tool_call>{"name": "read_file", "arguments": {"path": "a.py"}}</tool_call>')
+    p = OllamaProvider(model="gemma3", client=FakeClient(OllamaHTTPError(400, "gemma3 does not support tools"), reply))
+    p.on_notice = notices.append
+    r = p.complete("sys", [Message(role="user", content="x")], TOOLS)
+    assert p.text_tools and notices and "text tool calls" in notices[0]
+    assert r.stop_reason == STOP_TOOL and r.message.tool_calls[0].name == "read_file"
+    assert r.message.tool_calls[0].arguments == {"path": "a.py"} and r.message.content == "Let me look."
+    retry = p.client.bodies[1]
+    assert "tools" not in retry and "<tool_call>" in retry["messages"][0]["content"]
+
+
+def test_parse_text_tool_calls_variants():
+    names = {"read_file"}
+    _, calls = parse_text_tool_calls('```json\n{"name": "read_file", "arguments": {"path": "x"}}\n```', names)
+    assert calls[0].arguments == {"path": "x"}
+    text, calls = parse_text_tool_calls('Example:\n```json\n{"a": 1}\n```', names)
+    assert calls == [] and '{"a": 1}' in text
+    _, calls = parse_text_tool_calls("<tool_call>{oops}</tool_call>", names)
+    assert calls[0].parse_error
+    _, calls = parse_text_tool_calls('<tool_call>{"tool": "read_file", "parameters": "{\\"path\\": \\"y\\"}"}</tool_call>', names)
+    assert calls[0].name == "read_file" and calls[0].arguments == {"path": "y"}
+
+
+def test_missing_model_and_other_errors():
+    p = OllamaProvider(model="nope", client=FakeClient(OllamaHTTPError(404, 'model "nope" not found, try pulling it first')))
+    with pytest.raises(ProviderError, match="ollama pull nope"):
+        p.complete("s", [Message(role="user", content="x")], TOOLS)
+    p = OllamaProvider(client=FakeClient(OllamaHTTPError(500, "boom")))
+    with pytest.raises(OllamaHTTPError):
+        p.complete("s", [Message(role="user", content="x")], [])
+
+
+def test_host_from_env():
+    assert ollama_host({}) == "http://127.0.0.1:11434"
+    assert ollama_host({"OLLAMA_HOST": "0.0.0.0:11434"}) == "http://127.0.0.1:11434"
+    assert ollama_host({"OLLAMA_HOST": "https://box:1/"}) == "https://box:1"
+    assert make_provider("ollama:llama3.2", client=object()).label == "ollama:llama3.2"
+
+
+@pytest.fixture
+def fake_ollama():
+    """A local HTTP server that speaks enough of Ollama's API."""
+    requests = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"models": [{"name": "qwen2.5-coder:7b"}, {"name": "llama3.2:3b"}]}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(req)
+            if req["model"] == "missing":
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b'{"error":"model \\"missing\\" not found, try pulling it first"}')
+                return
+            self.send_response(200)
+            self.end_headers()
+            for c in chunks("ok|!"):
+                self.wfile.write((json.dumps(c) + "\n").encode())
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_port}", requests
+    srv.shutdown()
+
+
+def test_real_http_round_trip(fake_ollama):
+    host, requests = fake_ollama
+    client = OllamaClient(host)
+    assert list_models(client) == ["qwen2.5-coder:7b", "llama3.2:3b"]
+    p = OllamaProvider(model="qwen2.5-coder:7b", client=client)
+    assert p.complete("s", [Message(role="user", content="hi")], TOOLS).message.content == "ok!"
+    assert requests[0]["stream"] is True and requests[0]["tools"]
+    with pytest.raises(ProviderError, match="ollama pull missing"):
+        OllamaProvider(model="missing", client=client).complete("s", [Message(role="user", content="hi")], [])
+
+
+def test_not_running_gives_a_clear_error():
+    client = OllamaClient("http://127.0.0.1:9")
+    assert list_models(client) == []
+    with pytest.raises(ProviderError, match="ollama serve"):
+        OllamaProvider(client=client).complete("s", [Message(role="user", content="hi")], [])

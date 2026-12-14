@@ -17,7 +17,8 @@ API
   POST /api/approve           {id, answer}  answer a permission request
   POST /api/model             {spec}  switch provider/model
   POST /api/mode              {mode}
-  POST /api/undo | /api/clear
+  POST /api/review {path, action: keep|undo} | /api/undo | /api/clear
+  GET  /api/reviews  pending agent edits with their original content
 """
 from __future__ import annotations
 
@@ -38,7 +39,7 @@ from ..index.repomap import RepoIndex
 from ..index.walker import SKIP_DIRS
 from ..permissions import MODES, Permissions
 from ..prompts import build_system_prompt
-from ..providers import PROVIDERS, ProviderError, make_provider
+from ..providers import PROVIDERS, ProviderError, list_models, make_provider
 from ..session import Session
 from ..tools import ToolContext, ToolError, default_registry
 from ..tools.files import read_text, write_text
@@ -63,7 +64,7 @@ class UIState:
                  verify_rounds: int = 3) -> None:
         self.token = secrets.token_urlsafe(24)
         self.provider_factory = provider_factory
-        self.permissions = Permissions(mode, ask=self._ask)
+        self.permissions = Permissions(mode, ask=self._ask, live_edits=True)
         self.registry = default_registry()
         self.cost = CostTracker()
         self.compact_at = compact_at
@@ -75,6 +76,9 @@ class UIState:
         self._set_root(Path(root))
 
     def _set_root(self, root: Path) -> None:
+        self.reviews: dict[str, str | None] = {}  # abs path -> content before the agent touched it (None: new file)
+        self.review_notes: list[str] = []  # undone files, told to the agent on its next turn
+        self._ckpt_seen = 0
         self.root = root.expanduser().resolve()
         self.ctx = ToolContext(root=self.root, permissions=self.permissions,
                                config_checks=configured_checks(self.root, load_config(self.root)))
@@ -142,9 +146,56 @@ class UIState:
             data["summary"] = tool.summary(data["args"]) if tool else ""
         if ev.kind == "tool_end":
             data["content"] = data["content"][:4000]
+            self._push_file_changes()
         if ev.kind == "summary":
             data["tests"] = [p for p in data["changed"] if is_test_path(p)]
         self._push({"type": ev.kind, **data})
+
+    # ---- live edits: the agent writes real files; the user keeps or undoes them in the editor ----
+    def _push_file_changes(self) -> None:
+        cps = self.ctx.file_state.checkpoints
+        if len(cps) < self._ckpt_seen:
+            self._ckpt_seen = len(cps)
+        changed = []
+        for path, previous in cps[self._ckpt_seen:]:
+            self.reviews.setdefault(path, previous)
+            if path not in changed:
+                changed.append(path)
+        self._ckpt_seen = len(cps)
+        for path in changed:
+            self._push({"type": "file_changed", **self._review_entry(path)})
+
+    def _review_entry(self, path: str) -> dict[str, Any]:
+        p = Path(path)
+        original = self.reviews.get(path)
+        return {"path": str(p.relative_to(self.root)), "original": original or "", "new": original is None,
+                "deleted": not p.exists(), "content": read_text(p) if p.is_file() else ""}
+
+    def pending_reviews(self) -> list[dict[str, Any]]:
+        return [self._review_entry(p) for p in self.reviews]
+
+    def review(self, rel: str, action: str) -> dict[str, Any]:
+        """Keep or undo the agent's changes to one file (all of them since the last Keep)."""
+        path = str(self.ctx.resolve(rel))
+        if path not in self.reviews:
+            raise ToolError(f"no pending agent changes to {rel}")
+        if action not in ("keep", "undo"):
+            raise ToolError("action must be keep or undo")
+        original = self.reviews.pop(path)
+        fs = self.ctx.file_state
+        if action == "undo":
+            p = Path(path)
+            if original is None:
+                if p.exists():
+                    p.unlink()
+            else:
+                write_text(p, original)
+            fs.forget(p)  # the agent must re-read it before editing again
+            fs.changes += 1
+            self.review_notes.append(rel)
+        fs.checkpoints = [c for c in fs.checkpoints if c[0] != path]  # /undo no longer replays these
+        self._ckpt_seen = len(fs.checkpoints)
+        return {"path": rel, "action": action}
 
     def _ask(self, tool: str, summary: str) -> str:
         """Called from the agent thread: ask the browser and wait for the answer."""
@@ -172,6 +223,11 @@ class UIState:
             raise RuntimeError("the agent is already working")
         q: queue.Queue = queue.Queue()
         self.events = q
+        self._ckpt_seen = len(self.ctx.file_state.checkpoints)
+        if self.review_notes:
+            text = (f"[The user undid your changes to: {', '.join(self.review_notes)}. "
+                    "Those files are back to their earlier content.]\n\n" + text)
+            self.review_notes = []
 
         def work() -> None:
             try:
@@ -241,7 +297,7 @@ class UIState:
         return {"checks": [{"name": c.name, "command": c.command} for c in self.ctx.checks()],
                 "verified": self.ctx.is_verified if self.ctx.file_state.changes else None,
                 "root": str(self.root), "name": self.root.name, "model": self.provider.label,
-                "mode": self.permissions.mode, "modes": list(MODES), "providers": list(PROVIDERS),
+                "mode": self.permissions.mode, "modes": list(MODES), "providers": list(PROVIDERS), "local_models": list_models(),
                 "cost": self.cost.report(), "busy": self.busy.locked()}
 
     def set_model(self, spec: str) -> None:
@@ -316,6 +372,8 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._json(200, state.tree(q.get("path", "")))
                 if url.path == "/api/file":
                     return self._json(200, state.read(q.get("path", "")))
+                if url.path == "/api/reviews":
+                    return self._json(200, {"reviews": state.pending_reviews()})
                 if url.path == "/api/browse":
                     return self._json(200, state.browse(q.get("path", "")))
             except ToolError as e:
@@ -359,8 +417,14 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._json(200, state.info())
                 if path == "/api/verify":
                     return self._json(200, state.verify_now())
+                if path == "/api/review":
+                    return self._json(200, state.review(data.get("path", ""), data.get("action", "")))
                 if path == "/api/undo":
-                    return self._json(200, {"restored": state.ctx.file_state.undo()})
+                    restored = state.ctx.file_state.undo()
+                    if restored and not any(c[0] == restored for c in state.ctx.file_state.checkpoints):
+                        state.reviews.pop(restored, None)
+                    state._ckpt_seen = len(state.ctx.file_state.checkpoints)
+                    return self._json(200, {"restored": restored})
                 if path == "/api/clear":
                     state.clear()
                     return self._json(200, {"ok": True})

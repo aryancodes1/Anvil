@@ -17,7 +17,15 @@ def test_parse_spec():
 def test_detect_default_order():
     assert detect_default({"GROQ_API_KEY": "x", "OPENAI_API_KEY": "y"}) == "openai"
     assert detect_default({"GROQ_API_KEY": "x"}) == "groq"
-    assert detect_default({}) == "anthropic"
+    assert detect_default({}, local_models=lambda: []) == "anthropic"
+
+
+def test_detect_default_uses_running_ollama_when_no_keys():
+    assert detect_default({}, local_models=lambda: ["llama3.2:3b", "qwen2.5-coder:7b"]) == "ollama:qwen2.5-coder:7b"
+    assert detect_default({}, local_models=lambda: ["llama3.2:3b"]) == "ollama:llama3.2:3b"
+    assert detect_default({"GROQ_API_KEY": "x"}, local_models=lambda: ["m"]) == "groq"
+    assert parse_spec("ollama:qwen2.5-coder:7b") == ("ollama", "qwen2.5-coder:7b")
+    assert parse_spec("local:llama3.2") == ("ollama", "llama3.2")
 
 
 def test_make_provider():
