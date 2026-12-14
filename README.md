@@ -1,0 +1,61 @@
+# Anvil
+
+An open-source coding agent that runs in your terminal, on your real shell and files, built for
+large repositories. Works with Claude (Anthropic), OpenAI and Groq models.
+
+## Install
+
+```bash
+git clone <this repo> anvil && cd anvil
+python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+```
+
+Set a key for at least one provider:
+
+```bash
+export ANTHROPIC_API_KEY=...   # or: ant auth login
+export OPENAI_API_KEY=...
+export GROQ_API_KEY=...
+```
+
+## Use
+
+```bash
+cd your-project
+anvil                                   # interactive
+anvil -p "add a --json flag to the export command and test it"
+anvil -m groq:openai/gpt-oss-120b       # pick provider:model
+anvil -m anthropic:claude-sonnet-5-5 --effort medium
+anvil --mode auto                       # no approval prompts (deny list still applies)
+anvil --resume                          # continue the last session
+```
+
+In the REPL: `/model`, `/mode`, `/cost`, `/compact`, `/undo`, `/index`, `/clear`, `/help`, `/exit`.
+
+## What makes it good in big repos
+
+See [docs/01_research/weaknesses.md](docs/01_research/weaknesses.md) for the full list. In short:
+a cached symbol index and repo map so the agent finds code before reading it, capped tool output
+that spills to files, compaction before context rot, edit guards (read-before-edit, stale-file
+check, unique match, whitespace-tolerant fallback) with `/undo`, prompt caching, and a shell
+deny list with permission modes.
+
+## Project config
+
+Optional `.anvil/config.json` in a project (or `~/.config/anvil/config.json`):
+
+```json
+{"model": "anthropic:claude-opus-5-5", "mode": "ask", "effort": "high", "compact_at": 120000, "max_steps": 60}
+```
+
+Anvil also reads `AGENTS.md`, `CLAUDE.md` or `ANVIL.md` from the project root as instructions.
+
+## Develop
+
+```bash
+.venv/bin/python -m pytest -q
+```
+
+Start at [AGENTS.md](AGENTS.md) for the layout and [CONTEXT.md](CONTEXT.md) for the build steps.
+
+License: MIT.

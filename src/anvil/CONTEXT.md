@@ -1,0 +1,28 @@
+# src/anvil - module map
+
+One job: the code. Each module has one responsibility and one test file.
+
+| Module | Job | Test |
+|---|---|---|
+| `messages.py` | provider-neutral Message, ToolCall, Usage, Response | `tests/test_messages.py` |
+| `providers/base.py` | Provider interface, ToolSpec | covered by provider tests |
+| `providers/anthropic_provider.py` | Claude via Anthropic SDK: streaming, caching, thinking, fallbacks | `tests/test_provider_anthropic.py` |
+| `providers/openai_provider.py` | OpenAI + Groq via OpenAI SDK, streamed tool calls | `tests/test_provider_openai.py` |
+| `providers/__init__.py` | registry, `provider:model` specs, default detection | `tests/test_provider_registry.py` |
+| `permissions.py` | modes, deny list, read-only command detection | `tests/test_permissions.py` |
+| `context.py` | token estimate, output truncation + spill, compaction | `tests/test_context.py` |
+| `tools/base.py` | Tool, ToolContext, FileState (read tracking, undo), ToolRegistry | `tests/test_tools_files.py` |
+| `tools/files.py` | read_file, write_file, edit_file | `tests/test_tools_files.py` |
+| `tools/bash.py` | bash with persistent cwd, timeouts | `tests/test_tools_bash.py` |
+| `index/walker.py` | fast file listing honoring .gitignore | `tests/test_search.py` |
+| `tools/search.py` | grep (ripgrep or Python), glob | `tests/test_search.py` |
+| `index/repomap.py` | symbol extraction, cached index, ranking, repo map | `tests/test_repomap.py` |
+| `tools/code_index.py` | repo_map, find_symbol tools | `tests/test_repomap.py` |
+| `session.py` | JSONL sessions, resume, repair | `tests/test_session_cost_prompts.py` |
+| `cost.py` | token and dollar tracking | `tests/test_session_cost_prompts.py` |
+| `prompts.py` | system prompt with env, repo overview, AGENTS.md | `tests/test_session_cost_prompts.py` |
+| `agent.py` | the loop: call model, run tools, compact, detect repeats | `tests/test_agent.py` |
+| `cli.py` | REPL, one-shot mode, slash commands, permission prompts | `tests/test_cli.py` |
+
+## Check
+`.venv/bin/python -m pytest -q` from the repo root passes.

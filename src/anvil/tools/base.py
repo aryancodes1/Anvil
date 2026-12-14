@@ -1,0 +1,186 @@
+"""Tool interface, shared context, and the registry that validates and runs calls."""
+from __future__ import annotations
+
+import hashlib
+import json
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ..context import truncate_output
+from ..messages import ToolCall
+from ..permissions import Permissions
+from ..providers.base import ToolSpec
+
+
+@dataclass
+class ToolResult:
+    content: str
+    is_error: bool = False
+
+
+class ToolError(Exception):
+    """Raised inside a tool for an expected failure; becomes an error result."""
+
+
+class FileState:
+    """Remembers what the agent has read, so edits on stale or unread files are refused,
+    and keeps the pre-edit content of every changed file for /undo."""
+
+    def __init__(self) -> None:
+        self._seen: dict[str, str] = {}
+        self.checkpoints: list[tuple[str, str | None]] = []  # (path, previous content or None if new)
+
+    @staticmethod
+    def digest(text: str) -> str:
+        return hashlib.sha1(text.encode("utf-8", "surrogateescape")).hexdigest()
+
+    def mark(self, path: Path, text: str) -> None:
+        self._seen[str(path)] = self.digest(text)
+
+    def was_read(self, path: Path) -> bool:
+        return str(path) in self._seen
+
+    def is_fresh(self, path: Path, current_text: str) -> bool:
+        return self._seen.get(str(path)) == self.digest(current_text)
+
+    def checkpoint(self, path: Path, previous: str | None) -> None:
+        self.checkpoints.append((str(path), previous))
+
+    def undo(self) -> str | None:
+        """Restore the most recent change. Returns the path restored, or None."""
+        if not self.checkpoints:
+            return None
+        path, previous = self.checkpoints.pop()
+        p = Path(path)
+        if previous is None:
+            if p.exists():
+                p.unlink()
+            self._seen.pop(path, None)
+        else:
+            p.write_text(previous, encoding="utf-8", errors="surrogateescape", newline="")
+            self.mark(p, previous)
+        return path
+
+
+@dataclass
+class ToolContext:
+    root: Path
+    permissions: Permissions = field(default_factory=Permissions)
+    file_state: FileState = field(default_factory=FileState)
+    output_limit: int = 30_000  # chars of tool output the model sees; the rest spills to a file
+    cwd: Path | None = None  # bash working directory, persists across calls
+    state_dir: Path | None = None  # .anvil/ for spills, index, sessions
+
+    def __post_init__(self) -> None:
+        self.root = Path(self.root).resolve()
+        if self.cwd is None:
+            self.cwd = self.root
+        if self.state_dir is None:
+            self.state_dir = self.root / ".anvil"
+
+    def resolve(self, path: str, *, for_write: bool = False) -> Path:
+        """Resolve a model-supplied path against the project root.
+        Reads may go anywhere on disk; writes must stay inside the root."""
+        if not path:
+            raise ToolError("path is required")
+        p = Path(path).expanduser()
+        if not p.is_absolute():
+            p = self.root / p
+        p = p.resolve()
+        if for_write and not p.is_relative_to(self.root):
+            raise ToolError(f"refusing to write outside the project root ({self.root}): {p}")
+        return p
+
+    def rel(self, path: Path) -> str:
+        try:
+            return str(path.relative_to(self.root))
+        except ValueError:
+            return str(path)
+
+
+class Tool(ABC):
+    name: str = ""
+    description: str = ""
+    parameters: dict[str, Any] = {}
+    read_only: bool = True
+
+    def spec(self) -> ToolSpec:
+        return ToolSpec(self.name, self.description, self.parameters)
+
+    def summary(self, args: dict[str, Any]) -> str:
+        """One-line description for the terminal and for permission prompts."""
+        return json.dumps(args)[:120]
+
+    @abstractmethod
+    def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult: ...
+
+
+_JSON_TYPES = {
+    "string": str,
+    "integer": int,
+    "number": (int, float),
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+}
+
+
+def validate_args(schema: dict[str, Any], args: dict[str, Any]) -> str | None:
+    """Minimal JSON Schema check: required keys and top-level types. Returns an error or None."""
+    for key in schema.get("required", []):
+        if key not in args:
+            return f"missing required argument {key!r}"
+    props = schema.get("properties", {})
+    for key, val in args.items():
+        if key not in props:
+            if schema.get("additionalProperties") is False:
+                return f"unknown argument {key!r}"
+            continue
+        expected = props[key].get("type")
+        py = _JSON_TYPES.get(expected) if isinstance(expected, str) else None
+        if py is None:
+            continue
+        if expected in ("integer", "number") and isinstance(val, bool):
+            return f"argument {key!r} must be {expected}"
+        if not isinstance(val, py):
+            return f"argument {key!r} must be {expected}, got {type(val).__name__}"
+    return None
+
+
+class ToolRegistry:
+    def __init__(self, tools: list[Tool] | None = None) -> None:
+        self.tools: dict[str, Tool] = {}
+        for t in tools or []:
+            self.register(t)
+
+    def register(self, tool: Tool) -> None:
+        if tool.name in self.tools:
+            raise ValueError(f"duplicate tool {tool.name}")
+        self.tools[tool.name] = tool
+
+    def specs(self) -> list[ToolSpec]:
+        return [t.spec() for t in self.tools.values()]
+
+    def execute(self, call: ToolCall, ctx: ToolContext) -> ToolResult:
+        tool = self.tools.get(call.name)
+        if tool is None:
+            return ToolResult(f"unknown tool {call.name!r}; available: {', '.join(self.tools)}", True)
+        if call.parse_error:
+            return ToolResult(f"could not parse arguments: {call.parse_error}", True)
+        err = validate_args(tool.parameters, call.arguments)
+        if err:
+            return ToolResult(err, True)
+        if not tool.read_only:
+            decision = ctx.permissions.check_tool(tool.name, tool.summary(call.arguments), call.arguments)
+            if decision != "allow":
+                return ToolResult(f"permission denied: {decision}", True)
+        try:
+            result = tool.run(call.arguments, ctx)
+        except ToolError as e:
+            return ToolResult(str(e), True)
+        except Exception as e:  # a tool bug must not kill the session
+            return ToolResult(f"{type(e).__name__}: {e}", True)
+        result.content = truncate_output(result.content, ctx.output_limit, ctx.state_dir / "spill")
+        return result
