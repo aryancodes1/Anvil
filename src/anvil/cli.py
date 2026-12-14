@@ -261,7 +261,7 @@ def run_ui(args: argparse.Namespace) -> int:
                     compact_at=args.compact_at or cfg.get("compact_at", 120_000))
     server = serve(state, port=args.port)
     url = f"http://127.0.0.1:{server.server_address[1]}/"
-    print(f"Anvil UI for {root}\n  {url}\n  model {state.provider.label}, mode {state.permissions.mode}. Ctrl-C to stop.")
+    print(f"Anvil UI for {root}\n  {url}\n  model {state.provider.label}, mode {state.permissions.mode}. Ctrl-C to stop.", flush=True)
     if not args.no_browser:
         import webbrowser
         webbrowser.open(url)
