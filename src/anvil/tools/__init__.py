@@ -6,11 +6,12 @@ from .bash import Bash
 from .code_index import FindSymbol, RepoMap
 from .files import EditFile, ReadFile, WriteFile
 from .search import Glob, Grep
+from .workflow import UpdatePlan, Verify
 
 
 def default_registry() -> ToolRegistry:
     return ToolRegistry([
-        RepoMap(), FindSymbol(), Grep(), Glob(), ReadFile(), EditFile(), WriteFile(), Bash(),
+        UpdatePlan(), RepoMap(), FindSymbol(), Grep(), Glob(), ReadFile(), EditFile(), WriteFile(), Bash(), Verify(),
     ])
 
 

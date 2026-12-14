@@ -19,6 +19,7 @@ from .prompts import build_system_prompt
 from .providers import PROVIDERS, ProviderError, make_provider
 from .session import Session
 from .tools import ToolContext, default_registry
+from .verify import configured_checks, run_checks, summarize, all_passed
 
 HELP = """Commands:
   /model <provider[:model]>  switch model, e.g. /model groq:openai/gpt-oss-120b
@@ -26,6 +27,7 @@ HELP = """Commands:
   /cost                      tokens and spend so far
   /compact                   summarize history now to free context
   /undo                      revert the last file change made by the agent
+  /verify                    run the project's checks now
   /index                     rebuild the symbol index
   /clear                     start a new conversation
   /help, /exit"""
@@ -79,7 +81,8 @@ class App:
         if args.prompt and mode == "ask" and not sys.stdin.isatty():
             mode = "readonly"  # nobody can answer prompts; be safe
         self.permissions = Permissions(mode, ask=self.ask_permission)
-        self.ctx = ToolContext(root=self.root, permissions=self.permissions)
+        self.ctx = ToolContext(root=self.root, permissions=self.permissions,
+                               config_checks=configured_checks(self.root, self.cfg))
         self.registry = default_registry()
         self.cost = CostTracker()
         self.index = RepoIndex(self.root, self.ctx.state_dir / "index.json")
@@ -114,13 +117,14 @@ class App:
         except Exception as e:  # indexing must never block the agent
             stats, overview = {}, ""
             self.notice(f"index unavailable: {e}")
-        system = build_system_prompt(self.root, overview)
+        system = build_system_prompt(self.root, overview, checks=self.ctx.checks())
         compact_at = self.args.compact_at or self.cfg.get("compact_at", 120_000)
         agent = Agent(
             self.provider, self.registry, self.ctx, system,
             context=ContextManager(compact_at), session=session, cost=self.cost,
             max_steps=self.args.max_steps or self.cfg.get("max_steps", 60),
             on_event=self.on_event, messages=messages,
+            verify_rounds=self.cfg.get("verify_rounds", 3),
         )
         if stats:
             self.notice(f"indexed {stats.get('files', 0)} files ({stats.get('parsed', 0)} parsed)")
@@ -147,6 +151,26 @@ class App:
             preview = (first[0][:140] if first else "")
             mark = color("  ✗ ", "31", self.use_color) if ev.data["is_error"] else "  ⎿ "
             self.out.write(color(mark + preview, "2", self.use_color) + "\n")
+        elif ev.kind == "plan":
+            icons = {"done": "✓", "in_progress": "◐", "failed": "✗", "pending": "○"}
+            self.out.write("\n" + color("Plan", "1", self.use_color) + "\n")
+            for st in ev.data["steps"]:
+                self.out.write(f"  {icons.get(st['status'], '○')} {st['title']}\n")
+        elif ev.kind == "verify_start":
+            self.notice("verifying: " + ", ".join(c["name"] for c in ev.data["checks"]))
+        elif ev.kind == "verify":
+            for r in ev.data["results"]:
+                ok = r["passed"]
+                mark = color("  ✓ ", "32", self.use_color) if ok else color("  ✗ ", "31", self.use_color)
+                self.out.write(f"{mark}{r['name']} ({r['command']}, {r['duration']}s)\n")
+        elif ev.kind == "summary":
+            if ev.data["changed"]:
+                self.notice("changed: " + ", ".join(ev.data["changed"]))
+            v = ev.data["verified"]
+            if v is True:
+                self.out.write(color("✓ verified by deterministic checks\n", "32", self.use_color))
+            elif v is False:
+                self.out.write(color("⚠ NOT verified: checks still failing\n", "33", self.use_color))
         elif ev.kind == "compact":
             self.notice(f"compacted history ({ev.data['before']} messages -> {ev.data['after']})")
         elif ev.kind == "notice":
@@ -188,6 +212,15 @@ class App:
                     self.notice(f"model: {self.provider.label}")
                 except ProviderError as e:
                     self.notice(str(e))
+        elif cmd == "/verify":
+            checks = self.ctx.checks()
+            if not checks:
+                self.notice("no checks detected; set \"verify\": [commands] in .anvil/config.json")
+            else:
+                results = run_checks(checks, self.root)
+                self.ctx.record_verification(results)
+                self.out.write(summarize(results) + "\n")
+                self.notice("all checks passed" if all_passed(results) else "checks failed")
         elif cmd == "/undo":
             path = self.ctx.file_state.undo()
             self.notice(f"restored {path}" if path else "nothing to undo")
@@ -258,7 +291,8 @@ def run_ui(args: argparse.Namespace) -> int:
     load_env(root)
     cfg = load_config(root)
     state = UIState(root, model=args.model or cfg.get("model"), mode=args.mode or cfg.get("mode", "ask"),
-                    compact_at=args.compact_at or cfg.get("compact_at", 120_000))
+                    compact_at=args.compact_at or cfg.get("compact_at", 120_000),
+                    verify_rounds=cfg.get("verify_rounds", 3))
     server = serve(state, port=args.port)
     url = f"http://127.0.0.1:{server.server_address[1]}/"
     print(f"Anvil UI for {root}\n  {url}\n  model {state.provider.label}, mode {state.permissions.mode}. Ctrl-C to stop.", flush=True)

@@ -128,6 +128,29 @@
   #picker .foot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 14px; align-items: center; }
   #picker .foot .err { color: var(--red); margin-right: auto; font-size: 12px; }
   .open-btn { margin: 4px 12px 8px; background: var(--accent); color: #fff; border: 0; border-radius: 2px; padding: 5px 0; }
+  #plan { margin: 0 12px 6px; border: 1px solid var(--border); border-radius: 6px; background: #1f1f1f; display: none; flex: none; }
+  #plan .ph { display: flex; justify-content: space-between; padding: 6px 10px; font-size: 11px; text-transform: uppercase; color: var(--muted); }
+  #plan .bar { height: 2px; background: #333; margin: 0 10px 4px; }
+  #plan .bar i { display: block; height: 100%; background: var(--green); transition: width .3s; }
+  #plan ol { list-style: none; margin: 0; padding: 0 10px 8px; max-height: 190px; overflow: auto; }
+  #plan li { display: flex; gap: 8px; padding: 2px 0; line-height: 1.4; }
+  #plan li .s { width: 14px; flex: none; text-align: center; }
+  #plan li.done { color: var(--muted); } #plan li.done .s { color: var(--green); }
+  #plan li.in_progress { color: #fff; font-weight: 600; } #plan li.in_progress .s { color: #4fc1ff; }
+  #plan li.failed .s { color: var(--red); }
+  .vcard { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; flex: none; }
+  .vcard .vh { padding: 6px 10px; font-weight: 600; font-size: 12px; display: flex; justify-content: space-between; }
+  .vcard.pass .vh { background: #1e3a24; color: var(--green); } .vcard.fail .vh { background: #3f1f1f; color: var(--red); }
+  .vcard.run .vh { background: #1f2d3a; color: #4fc1ff; }
+  .vcard .vr { padding: 4px 10px; font: 12px var(--mono); border-top: 1px solid var(--border); cursor: pointer; }
+  .vcard .vr .o { display: none; white-space: pre-wrap; color: #9d9d9d; margin-top: 4px; max-height: 240px; overflow: auto; }
+  .vcard .vr.open .o { display: block; }
+  .sum { border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 12px; flex: none; }
+  .sum .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-weight: 600; margin-bottom: 6px; }
+  .sum .ok { background: #1e3a24; color: var(--green); } .sum .warn { background: #3a3317; color: var(--yellow); }
+  .sum .none { background: #333; color: var(--muted); }
+  .sum a { color: #4fc1ff; cursor: pointer; text-decoration: none; margin-right: 8px; } .sum a:hover { text-decoration: underline; }
+  .sum .tag { font-size: 10px; color: var(--green); border: 1px solid #3c8d3c; border-radius: 3px; padding: 0 3px; margin-left: 2px; }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-thumb { background: #79797966; }
   ::-webkit-scrollbar-corner { background: transparent; }
@@ -171,7 +194,7 @@
   <aside id="chat">
     <div class="resize-x" id="resize-chat"></div>
     <div class="pane-title">Agent
-      <span class="actions"><button id="undo" title="Undo last agent file change">↶</button><button id="new-chat" title="New conversation">＋</button></span>
+      <span class="actions"><button id="verify-now" title="Run the project's checks">✓ Verify</button><button id="undo" title="Undo last agent file change">↶</button><button id="new-chat" title="New conversation">＋</button></span>
     </div>
     <div class="chat-controls">
       <input id="model" list="models" title="provider:model" spellcheck="false">
@@ -182,6 +205,7 @@
       </datalist>
       <select id="mode" title="Permission mode"></select>
     </div>
+    <div id="plan"><div class="ph"><span>Plan</span><span id="plan-count"></span></div><div class="bar"><i id="plan-bar"></i></div><ol id="plan-list"></ol></div>
     <div id="messages"></div>
     <div class="composer">
       <textarea id="prompt" placeholder="Ask Anvil to build, fix or explain something…  (Enter to send, Shift+Enter for newline)"></textarea>
@@ -191,7 +215,7 @@
 
   <footer id="status">
     <span id="st-branch">⎇ anvil</span><span id="st-busy"></span>
-    <span class="right"><span id="st-pos"></span><span id="st-lang"></span><span id="st-model"></span><span id="st-cost"></span></span>
+    <span class="right"><span id="st-checks"></span><span id="st-pos"></span><span id="st-lang"></span><span id="st-model"></span><span id="st-cost"></span></span>
   </footer>
 </div>
 
@@ -232,6 +256,9 @@ async function loadInfo() {
   $("title-text").textContent = info.name + " — Anvil";
   $("model").value = info.model;
   $("st-model").textContent = info.model;
+  const v = info.verified === true ? "✓ verified" : info.verified === false ? "⚠ unverified changes" : "";
+  $("st-checks").textContent = (info.checks.length ? "checks: " + info.checks.map((c) => c.name).join(", ") : "no checks detected") + (v ? " · " + v : "");
+  $("st-checks").title = info.checks.map((c) => c.command).join("\n");
   $("st-cost").textContent = costLabel(info.cost);
   const sel = $("mode");
   if (!sel.options.length) info.modes.forEach((m) => sel.add(new Option(m, m)));
@@ -419,6 +446,7 @@ async function sendChat() {
   $("prompt").value = "";
   addMsg("user", text);
   setBusy(true);
+  renderPlan([]);
   let current = null, currentText = "", edited = false;
   const tools = [];
   const handle = (ev) => {
@@ -448,6 +476,26 @@ async function sendChat() {
         card.className = "msg notice";
       });
       $("messages").appendChild(card); scrollChat();
+    } else if (ev.type === "plan") {
+      renderPlan(ev.steps);
+    } else if (ev.type === "verify_start") {
+      current = null;
+      const card = document.createElement("div");
+      card.className = "vcard run"; card.id = "verifying";
+      card.innerHTML = `<div class="vh"><span><span class="spin"></span> Verifying: ${esc(ev.checks.map((c) => c.name).join(", "))}</span></div>`;
+      $("messages").appendChild(card); scrollChat();
+    } else if (ev.type === "verify") {
+      current = null;
+      const card = verifyCard(ev.results, ev.passed, ev.auto ? "automatic check before finishing" : "verify tool");
+      const pending = $("verifying");
+      if (pending && ev.auto) pending.replaceWith(card); else $("messages").appendChild(card);
+      if (!ev.passed && ev.auto) addMsg("notice", "Sending the failures back to the agent to fix…");
+      scrollChat();
+    } else if (ev.type === "summary") {
+      current = null;
+      if (ev.plan && ev.plan.length) renderPlan(ev.plan);
+      $("messages").appendChild(summaryCard(ev)); scrollChat();
+      if (ev.changed.length) edited = true;
     } else if (ev.type === "compact" || ev.type === "notice") {
       addMsg("notice", ev.text || `history compacted (${ev.before} → ${ev.after} messages)`);
     } else if (ev.type === "done") {
@@ -509,7 +557,7 @@ async function openFolder(path) {
   hidePicker();
   for (const t of state.tabs) if (t.model) t.model.dispose();
   state.tabs = []; state.open = new Set([""]); activate(null);
-  $("messages").innerHTML = ""; $("term").innerHTML = ""; $("term-prompt").textContent = "$";
+  $("messages").innerHTML = ""; renderPlan([]); $("term").innerHTML = ""; $("term-prompt").textContent = "$";
   await loadInfo(); renderTree();
   addMsg("notice", "Opened " + path + ". New conversation started.");
 }
@@ -520,6 +568,52 @@ $("pk-up").onclick = () => picker.parent && browse(picker.parent);
 $("pk-open").onclick = () => openFolder($("pk-path").value.trim() || picker.path);
 $("pk-path").onkeydown = (e) => { if (e.key === "Enter") browse($("pk-path").value.trim()); if (e.key === "Escape") hidePicker(); };
 $("picker-bg").onclick = (e) => { if (e.target === $("picker-bg")) hidePicker(); };
+
+/* ---------- plan + verification ---------- */
+const PLAN_ICONS = { done: "✓", in_progress: "◐", failed: "✗", pending: "○" };
+function renderPlan(steps) {
+  if (!steps || !steps.length) { $("plan").style.display = "none"; return; }
+  $("plan").style.display = "block";
+  const done = steps.filter((s) => s.status === "done").length;
+  $("plan-count").textContent = `${done}/${steps.length}`;
+  $("plan-bar").style.width = (100 * done / steps.length) + "%";
+  $("plan-list").innerHTML = steps.map((s) => `<li class="${s.status}"><span class="s">${PLAN_ICONS[s.status] || "○"}</span><span>${esc(s.title)}</span></li>`).join("");
+}
+function verifyCard(results, passed, label) {
+  const el = document.createElement("div");
+  el.className = "vcard " + (passed ? "pass" : "fail");
+  const total = results.reduce((a, r) => a + r.duration, 0).toFixed(1);
+  el.innerHTML = `<div class="vh"><span>${passed ? "✓ Verified" : "✗ Verification failed"} · ${esc(label)}</span><span>${total}s</span></div>` +
+    results.map((r) => `<div class="vr"><span style="color:${r.passed ? "var(--green)" : "var(--red)"}">${r.passed ? "✓" : "✗"}</span> ${esc(r.name)} <span style="color:var(--muted)">${esc(r.command)}</span><div class="o">${esc(r.output || "(no output)")}</div></div>`).join("");
+  el.querySelectorAll(".vr").forEach((row) => row.onclick = () => row.classList.toggle("open"));
+  if (!passed) el.querySelectorAll(".vr").forEach((row, i) => { if (!results[i].passed) row.classList.add("open"); });
+  return el;
+}
+function summaryCard(ev) {
+  const el = document.createElement("div");
+  el.className = "sum";
+  const badge = ev.verified === true ? '<span class="badge ok">✓ Verified by deterministic checks</span>'
+    : ev.verified === false ? '<span class="badge warn">⚠ Not verified: checks still failing</span>'
+    : '<span class="badge none">No files changed</span>';
+  const files = ev.changed.map((f) => `<a data-f="${esc(f)}">${esc(f)}</a>${ev.tests.includes(f) ? '<span class="tag">test</span>' : ""}`).join(" ");
+  const warns = Object.entries(ev.test_warnings || {}).map(([f, w]) => `<div style="color:var(--yellow);margin-top:4px">⚠ ${esc(f)}: ${esc(w.join("; "))}</div>`).join("");
+  el.innerHTML = badge + (ev.changed.length ? `<div>Changed: ${files}</div>` : "") + warns;
+  el.querySelectorAll("a").forEach((a) => a.onclick = () => openFile(a.dataset.f, { reload: true }));
+  return el;
+}
+async function verifyNow() {
+  if (state.busy) return;
+  const card = document.createElement("div");
+  card.className = "vcard run"; card.innerHTML = '<div class="vh"><span><span class="spin"></span> Running checks…</span></div>';
+  $("messages").appendChild(card); scrollChat();
+  try {
+    const r = await api("/api/verify", { method: "POST", body: "{}" });
+    card.replaceWith(r.error ? Object.assign(document.createElement("div"), { className: "msg notice", textContent: r.error + '. Add a test, or set "verify" in .anvil/config.json.' })
+      : verifyCard(r.results, r.passed, "manual run"));
+  } catch (e) { card.replaceWith(Object.assign(document.createElement("div"), { className: "msg error", textContent: e.message })); }
+  scrollChat(); loadInfo();
+}
+$("verify-now").onclick = verifyNow;
 
 /* ---------- resizing ---------- */
 function dragger(handle, onMove) {
@@ -549,7 +643,7 @@ $("focus-chat").onclick = () => $("prompt").focus();
 $("model").onchange = async () => { try { await api("/api/model", { method: "POST", body: JSON.stringify({ spec: $("model").value }) }); addMsg("notice", "model: " + $("model").value); } catch (e) { addMsg("error", e.message); } loadInfo(); };
 $("mode").onchange = async () => { await api("/api/mode", { method: "POST", body: JSON.stringify({ mode: $("mode").value }) }); addMsg("notice", "permission mode: " + $("mode").value); };
 $("undo").onclick = async () => { const r = await api("/api/undo", { method: "POST" }); addMsg("notice", r.restored ? "restored " + r.restored : "nothing to undo"); if (r.restored) refreshAfterAgentEdit(); };
-$("new-chat").onclick = async () => { if (state.busy) return; await api("/api/clear", { method: "POST" }); $("messages").innerHTML = ""; addMsg("notice", "new conversation"); };
+$("new-chat").onclick = async () => { if (state.busy) return; await api("/api/clear", { method: "POST" }); $("messages").innerHTML = ""; renderPlan([]); addMsg("notice", "new conversation"); };
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveActive(); }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") { e.preventDefault(); showPicker(); }

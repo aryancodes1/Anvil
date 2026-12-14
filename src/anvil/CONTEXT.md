@@ -17,11 +17,13 @@ One job: the code. Each module has one responsibility and one test file.
 | `index/walker.py` | fast file listing honoring .gitignore | `tests/test_search.py` |
 | `tools/search.py` | grep (ripgrep or Python), glob | `tests/test_search.py` |
 | `index/repomap.py` | symbol extraction, cached index, ranking, repo map | `tests/test_repomap.py` |
+| `tools/workflow.py` | update_plan (visible checklist), verify (run checks) | `tests/test_verify.py` |
+| `verify.py` | detect a project's deterministic checks, run them, flag weakened tests | `tests/test_verify.py` |
 | `tools/code_index.py` | repo_map, find_symbol tools | `tests/test_repomap.py` |
 | `session.py` | JSONL sessions, resume, repair | `tests/test_session_cost_prompts.py` |
 | `cost.py` | token and dollar tracking | `tests/test_session_cost_prompts.py` |
 | `prompts.py` | system prompt with env, repo overview, AGENTS.md | `tests/test_session_cost_prompts.py` |
-| `agent.py` | the loop: call model, run tools, compact, detect repeats | `tests/test_agent.py` |
+| `agent.py` | the loop: call model, run tools, compact, detect repeats, verification gate | `tests/test_agent.py` |
 | `cli.py` | REPL, one-shot mode, `--ui`, slash commands, permission prompts | `tests/test_cli.py` |
 | `env.py` | load API keys from `.env` files | `tests/test_env.py` |
 | `ui/server.py` | local web UI API: files, terminal, streamed agent chat, approvals | `tests/test_ui_server.py` |

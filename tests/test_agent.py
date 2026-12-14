@@ -18,7 +18,7 @@ def make(ctx, script, **kw):
 def test_plain_answer(ctx):
     agent, provider, _ = make(ctx, [reply("hello")])
     assert agent.run("hi") == "hello"
-    assert provider.requests[0]["system"] == "SYS" and len(provider.requests[0]["tools"]) == 8
+    assert provider.requests[0]["system"] == "SYS" and len(provider.requests[0]["tools"]) == 10
 
 
 def test_tool_loop_edits_a_file(ctx):
@@ -28,7 +28,7 @@ def test_tool_loop_edits_a_file(ctx):
         call("edit_file", {"path": "a.py", "old_string": "x = 1", "new_string": "x = 2"}, id="2"),
         reply("changed x"),
     ]
-    agent, provider, events = make(ctx, script)
+    agent, provider, events = make(ctx, script, verify_rounds=0)
     assert agent.run("set x to 2") == "changed x"
     assert (ctx.root / "a.py").read_text() == "x = 2\n"
     roles = [m.role for m in agent.messages]
@@ -109,3 +109,97 @@ def test_session_persists_messages(ctx, tmp_path):
     agent, _, _ = make(ctx, [reply("hey")], session=session)
     agent.run("hi")
     assert [m.role for m in session.load()] == ["user", "assistant"]
+
+
+# ---------- verification gate ----------
+
+def _project_with_test(root, passing=True):
+    (root / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    expected = 4 if passing else 5
+    (root / "test_calc.py").write_text(f"from calc import add\n\ndef test_add():\n    assert add(2, 2) == {expected}\n")
+
+
+def test_gate_auto_runs_checks_and_passes(ctx):
+    import sys
+    from anvil.verify import Check
+    _project_with_test(ctx.root)
+    ctx.config_checks = [Check("pytest", f"{sys.executable} -m pytest -q -p no:cacheprovider")]
+    script = [call("write_file", {"path": "notes.txt", "content": "x"}), reply("done")]
+    agent, provider, events = make(ctx, script)
+    assert agent.run("add notes") == "done"
+    verify = [e for e in events if e.kind == "verify"]
+    assert verify and verify[0].data["passed"] and verify[0].data["auto"]
+    summary = [e for e in events if e.kind == "summary"][-1].data
+    assert summary["verified"] is True and summary["changed"] == ["notes.txt"]
+    assert len(provider.requests) == 2  # no extra round trip when checks pass
+
+
+def test_gate_feeds_failures_back_until_fixed(ctx):
+    import sys
+    from anvil.verify import Check
+    _project_with_test(ctx.root, passing=False)
+    ctx.config_checks = [Check("pytest", f"{sys.executable} -m pytest -q -p no:cacheprovider")]
+    script = [
+        call("write_file", {"path": "notes.txt", "content": "x"}, id="1"),
+        reply("all done"),  # gate runs pytest -> fails -> model is sent back
+        call("read_file", {"path": "test_calc.py"}, id="2"),
+        call("edit_file", {"path": "test_calc.py", "old_string": "== 5", "new_string": "== 4"}, id="3"),
+        reply("fixed the wrong expectation in the test"),
+    ]
+    agent, provider, events = make(ctx, script)
+    assert agent.run("task") == "fixed the wrong expectation in the test"
+    sent_back = provider.requests[2]["messages"][-1]
+    assert sent_back.role == "user" and "verification FAILED" in sent_back.content and "assert 4 == 5" in sent_back.content
+    results = [e.data["passed"] for e in events if e.kind == "verify"]
+    assert results == [False, True]
+    assert [e for e in events if e.kind == "summary"][-1].data["verified"] is True
+
+
+def test_gate_gives_up_after_cap(ctx):
+    from anvil.verify import Check
+    ctx.config_checks = [Check("always-fails", "exit 1")]
+    script = [call("write_file", {"path": "a.txt", "content": "x"})] + [reply(f"done {i}") for i in range(5)]
+    agent, provider, events = make(ctx, script, verify_rounds=2)
+    agent.run("task")
+    assert [e.data["passed"] for e in events if e.kind == "verify"] == [False, False]
+    assert [e for e in events if e.kind == "summary"][-1].data["verified"] is False
+    assert any("not verified" in e.data.get("text", "") for e in events if e.kind == "notice")
+
+
+def test_gate_asks_for_a_test_when_none_detected(ctx):
+    script = [call("write_file", {"path": "a.py", "content": "x = 1\n"}),
+              reply("done"),
+              call("verify", {"commands": ["true"]}, id="v"),
+              reply("verified with a test")]
+    agent, provider, events = make(ctx, script)
+    assert agent.run("task") == "verified with a test"
+    assert "no test command" in provider.requests[2]["messages"][-1].content
+    assert [e for e in events if e.kind == "summary"][-1].data["verified"] is True
+
+
+def test_no_gate_when_nothing_changed(ctx):
+    from anvil.verify import Check
+    ctx.config_checks = [Check("x", "exit 1")]
+    agent, provider, events = make(ctx, [call("read_file", {"path": "x"}), reply("just reading")])
+    assert agent.run("explain") == "just reading"
+    assert not [e for e in events if e.kind == "verify"]
+    assert [e for e in events if e.kind == "summary"][-1].data["verified"] is None
+
+
+def test_plan_events(ctx):
+    steps = [{"title": "a", "status": "done"}, {"title": "b", "status": "pending"}]
+    agent, _, events = make(ctx, [call("update_plan", {"steps": steps}), reply("ok")])
+    agent.run("plan it")
+    assert [e.data["steps"] for e in events if e.kind == "plan"] == [steps]
+
+
+def test_summary_warns_when_a_test_is_weakened(ctx):
+    (ctx.root / "test_x.py").write_text("def test_x():\n    assert 1 == 1\n    assert 2 == 2\n")
+    script = [call("read_file", {"path": "test_x.py"}, id="r"),
+              call("edit_file", {"path": "test_x.py", "old_string": "    assert 2 == 2\n", "new_string": ""}, id="e"),
+              reply("done")]
+    agent, _, events = make(ctx, script, verify_rounds=0)
+    agent.run("simplify test")
+    summary = [e for e in events if e.kind == "summary"][-1].data
+    assert "fewer assertions" in summary["test_warnings"]["test_x.py"][0]
+    assert any("Check test_x.py" in e.data.get("text", "") for e in events if e.kind == "notice")

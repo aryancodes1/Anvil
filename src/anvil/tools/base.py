@@ -31,6 +31,7 @@ class FileState:
     def __init__(self) -> None:
         self._seen: dict[str, str] = {}
         self.checkpoints: list[tuple[str, str | None]] = []  # (path, previous content or None if new)
+        self.changes = 0  # bumps on every write, undo, or file-changing shell command
 
     @staticmethod
     def digest(text: str) -> str:
@@ -47,12 +48,14 @@ class FileState:
 
     def checkpoint(self, path: Path, previous: str | None) -> None:
         self.checkpoints.append((str(path), previous))
+        self.changes += 1
 
     def undo(self) -> str | None:
         """Restore the most recent change. Returns the path restored, or None."""
         if not self.checkpoints:
             return None
         path, previous = self.checkpoints.pop()
+        self.changes += 1
         p = Path(path)
         if previous is None:
             if p.exists():
@@ -72,6 +75,11 @@ class ToolContext:
     output_limit: int = 30_000  # chars of tool output the model sees; the rest spills to a file
     cwd: Path | None = None  # bash working directory, persists across calls
     state_dir: Path | None = None  # .anvil/ for spills, index, sessions
+    config_checks: list | None = None  # `verify` commands from config, if set
+    plan: list[dict[str, str]] = field(default_factory=list)
+    learned_checks: list = field(default_factory=list)  # verify commands the model proved useful
+    last_verification: list = field(default_factory=list)
+    verified_changes: int = -1  # file_state.changes value at the last passing verification
 
     def __post_init__(self) -> None:
         self.root = Path(self.root).resolve()
@@ -79,6 +87,29 @@ class ToolContext:
             self.cwd = self.root
         if self.state_dir is None:
             self.state_dir = self.root / ".anvil"
+
+    def checks(self) -> list:
+        """The deterministic checks for this project (config, then learned, then detected)."""
+        from ..verify import detect_checks
+        if self.config_checks:
+            return list(self.config_checks)
+        if self.learned_checks:
+            return list(self.learned_checks)
+        return detect_checks(self.root)
+
+    def remember_checks(self, checks: list) -> None:
+        known = {c.command for c in self.learned_checks}
+        self.learned_checks += [c for c in checks if c.command not in known]
+
+    def record_verification(self, results: list) -> None:
+        from ..verify import all_passed
+        self.last_verification = results
+        if all_passed(results):
+            self.verified_changes = self.file_state.changes
+
+    @property
+    def is_verified(self) -> bool:
+        return self.verified_changes == self.file_state.changes
 
     def resolve(self, path: str, *, for_write: bool = False) -> Path:
         """Resolve a model-supplied path against the project root.

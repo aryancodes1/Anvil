@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import time
 from typing import Any
 
 from ..messages import (
@@ -57,6 +59,44 @@ def to_openai_tools(tools: list[ToolSpec]) -> list[dict[str, Any]]:
     ]
 
 
+MAX_RATE_LIMIT_WAITS = 6
+MAX_BAD_GENERATIONS = 3
+
+
+def is_bad_generation(e: Exception) -> bool:
+    """Groq returns 400 tool_use_failed / failed_generation when a model writes an unparsable tool call."""
+    if getattr(e, "status_code", None) != 400:
+        return False
+    text = str(e) + json.dumps(getattr(e, "body", None) or {}, default=str)
+    low = text.lower()
+    return any(k in low for k in ("tool_use_failed", "failed_generation", "parsing failed", "parse tool call"))
+
+
+def retry_delay(headers: Any, attempt: int) -> float:
+    """Seconds to wait after a 429, from retry-after or x-ratelimit-reset-* headers."""
+    def get_h(name: str) -> str | None:
+        try:
+            return headers.get(name)
+        except AttributeError:
+            return None
+    ra = get_h("retry-after")
+    if ra:
+        try:
+            return min(float(ra), 120.0)
+        except ValueError:
+            pass
+    for name in ("x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"):
+        val = get_h(name)
+        if val:
+            m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?(?:([\d.]+)ms)?", val.strip())
+            if m and any(m.groups()):
+                h, mi, sec, ms = m.groups()
+                total = int(h or 0) * 3600 + int(mi or 0) * 60 + float(sec or 0) + float(ms or 0) / 1000
+                if total <= 120:
+                    return max(total, 0.5)
+    return min(2.0 ** attempt, 60.0)
+
+
 def parse_arguments(raw: str) -> tuple[dict[str, Any], str | None]:
     if not raw or not raw.strip():
         return {}, None
@@ -81,7 +121,7 @@ class OpenAIProvider(Provider):
         key = os.environ.get(self.env_key)
         if not key:
             raise ProviderError(f"{self.env_key} is not set")
-        return OpenAI(api_key=key, base_url=self.base_url)
+        return OpenAI(api_key=key, base_url=self.base_url, max_retries=1)
 
     def build_params(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -97,8 +137,33 @@ class OpenAIProvider(Provider):
 
     def complete(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> Response:
         params = self.build_params(system, messages, tools)
-        stream = self.client.chat.completions.create(**params)
-        return self.consume(stream)
+        bad_generations = 0
+        for attempt in range(MAX_RATE_LIMIT_WAITS + MAX_BAD_GENERATIONS + 1):
+            try:
+                stream = self.client.chat.completions.create(**params)
+                return self.consume(stream)
+            except Exception as e:
+                if is_bad_generation(e) and bad_generations < MAX_BAD_GENERATIONS:
+                    bad_generations += 1  # the model emitted a malformed tool call; sampling again usually works
+                    self._notice(f"{self.name}: model produced a malformed tool call; retrying")
+                    continue
+                if getattr(e, "status_code", None) != 429 or attempt == MAX_RATE_LIMIT_WAITS:
+                    raise
+                headers = getattr(getattr(e, "response", None), "headers", {}) or {}
+                wait = retry_delay(headers, attempt)
+                remaining = headers.get("x-ratelimit-remaining-requests") if hasattr(headers, "get") else None
+                note = f"{self.name} rate limit hit; waiting {wait:.0f}s and retrying"
+                if remaining == "0":
+                    note = f"{self.name} request quota used up ({headers.get('x-ratelimit-reset-requests', '?')} until reset)"
+                    self._notice(note)
+                    raise
+                self._notice(note)
+                self.sleep(wait)
+        raise RuntimeError("unreachable")
+
+    @staticmethod
+    def sleep(seconds: float) -> None:
+        time.sleep(seconds)
 
     def consume(self, stream: Any) -> Response:
         """Fold a chat-completions chunk stream into one Response."""

@@ -23,16 +23,17 @@ Each step's check is its test file; a step is done when `pytest tests/<file>` pa
 | 14 | Live smoke test with a real key | `anvil -p "..."` | a real task completes | done on Groq `openai/gpt-oss-20b`; Anthropic/OpenAI need keys |
 | 15 | API keys from `.env` | `src/anvil/env.py` | `tests/test_env.py` | done |
 | 16 | VS Code-style web UI (`anvil --ui`) | `src/anvil/ui/` | `tests/test_ui_server.py` + browser check | done |
+| 17 | Verification-first: plan tool, check detection, auto-verify gate + fix loop, weakened-test flags | `src/anvil/verify.py`, `src/anvil/tools/workflow.py`, `agent.py` | `tests/test_verify.py`, `tests/test_agent.py` | done (live on Groq `openai/gpt-oss-120b`) |
 
 ## Next steps (not started)
 
 | # | Step | Why |
 |---|---|---|
-| 17 | Parallel read-only tool calls | faster exploration in big repos |
-| 18 | Sub-agent for wide searches (own context, returns a summary) | keeps the main context clean |
-| 19 | MCP client | plug in external tools |
-| 20 | Tree-sitter symbol extraction (optional dependency) | more accurate than regex for C++/Java |
-| 21 | Eval suite on real repos | measure edit success and cost per task |
+| 18 | Parallel read-only tool calls | faster exploration in big repos |
+| 19 | Sub-agent for wide searches (own context, returns a summary) | keeps the main context clean |
+| 20 | MCP client | plug in external tools |
+| 21 | Tree-sitter symbol extraction (optional dependency) | more accurate than regex for C++/Java |
+| 22 | Eval suite on real repos | measure edit success and cost per task |
 
 ## Check
 

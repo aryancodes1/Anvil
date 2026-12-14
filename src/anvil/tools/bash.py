@@ -7,6 +7,7 @@ dev server cannot freeze the agent.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 from pathlib import Path
@@ -15,6 +16,10 @@ from typing import Any
 from .base import Tool, ToolContext, ToolError, ToolResult
 
 CWD_MARK = "__ANVIL_CWD__"
+WRITES_FILES = re.compile(
+    r"((?<![\d&])>(?!&)|\btee\b|\bsed\s+-i|\b(rm|mv|cp|touch|mkdir|rmdir|ln|chmod|patch|unzip|tar)\b|"
+    r"\bgit\s+(apply|checkout|restore|reset|merge|rebase|pull|stash|cherry-pick)\b|"
+    r"\b(npm|pnpm|yarn|pip|uv|cargo|go)\s+(install|add|remove|uninstall|get|init|create)\b)")
 DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 600
 
@@ -77,6 +82,8 @@ class Bash(Tool):
                 pass
             out, _ = proc.communicate()
             timed_out = True
+        if WRITES_FILES.search(command):
+            ctx.file_state.changes += 1  # may have changed files: verification is due again
         text = out.decode("utf-8", errors="replace")
         body, new_cwd = split_cwd(text)
         if new_cwd and Path(new_cwd).is_dir():

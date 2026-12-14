@@ -42,23 +42,32 @@ from ..providers import PROVIDERS, ProviderError, make_provider
 from ..session import Session
 from ..tools import ToolContext, ToolError, default_registry
 from ..tools.files import read_text, write_text
+from ..verify import all_passed, configured_checks, is_test_path, run_checks
 
 STATIC = Path(__file__).parent / "static"
 MAX_EDITOR_BYTES = 5_000_000
 PERMISSION_TIMEOUT = 600
 
 
+def load_config(root: Path) -> dict[str, Any]:
+    from ..cli import load_config as _load
+    return _load(root)
+
+
+
 class UIState:
     """Everything one UI window shares: workspace, agent, and the chat stream."""
 
     def __init__(self, root: Path, model: str | None = None, mode: str = "ask",
-                 provider_factory: Callable[..., Any] = make_provider, compact_at: int = 120_000) -> None:
+                 provider_factory: Callable[..., Any] = make_provider, compact_at: int = 120_000,
+                 verify_rounds: int = 3) -> None:
         self.token = secrets.token_urlsafe(24)
         self.provider_factory = provider_factory
         self.permissions = Permissions(mode, ask=self._ask)
         self.registry = default_registry()
         self.cost = CostTracker()
         self.compact_at = compact_at
+        self.verify_rounds = verify_rounds
         self.events: queue.Queue | None = None  # the open chat stream, if any
         self.pending: dict[str, dict[str, Any]] = {}  # permission id -> {"event", "answer"}
         self.busy = threading.Lock()
@@ -67,7 +76,8 @@ class UIState:
 
     def _set_root(self, root: Path) -> None:
         self.root = root.expanduser().resolve()
-        self.ctx = ToolContext(root=self.root, permissions=self.permissions)
+        self.ctx = ToolContext(root=self.root, permissions=self.permissions,
+                               config_checks=configured_checks(self.root, load_config(self.root)))
         self.index = RepoIndex(self.root, self.ctx.state_dir / "index.json")
         self.agent = self._new_agent()
 
@@ -114,9 +124,11 @@ class UIState:
             overview = self.index.overview()
         except Exception:
             overview = ""
-        return Agent(self.provider, self.registry, self.ctx, build_system_prompt(self.root, overview),
+        return Agent(self.provider, self.registry, self.ctx,
+                     build_system_prompt(self.root, overview, checks=self.ctx.checks()),
                      context=ContextManager(self.compact_at), cost=self.cost,
-                     session=Session(self.ctx.state_dir / "sessions"), on_event=self._on_event)
+                     session=Session(self.ctx.state_dir / "sessions"), on_event=self._on_event,
+                     verify_rounds=self.verify_rounds)
 
     def _push(self, event: dict[str, Any]) -> None:
         q = self.events
@@ -130,6 +142,8 @@ class UIState:
             data["summary"] = tool.summary(data["args"]) if tool else ""
         if ev.kind == "tool_end":
             data["content"] = data["content"][:4000]
+        if ev.kind == "summary":
+            data["tests"] = [p for p in data["changed"] if is_test_path(p)]
         self._push({"type": ev.kind, **data})
 
     def _ask(self, tool: str, summary: str) -> str:
@@ -209,8 +223,24 @@ class UIState:
         res = self.registry.tools["bash"].run({"command": command}, self.ctx)
         return {"output": res.content, "error": res.is_error, "cwd": str(self.ctx.cwd)}
 
+    def verify_now(self) -> dict[str, Any]:
+        """The Verify button: run the project's checks outside any agent turn."""
+        checks = self.ctx.checks()
+        if not checks:
+            return {"passed": False, "results": [], "error": "no checks detected for this project"}
+        if not self.busy.acquire(blocking=False):
+            raise ToolError("the agent is working; it verifies on its own")
+        try:
+            results = run_checks(checks, self.root)
+            self.ctx.record_verification(results)
+        finally:
+            self.busy.release()
+        return {"passed": all_passed(results), "results": [r.to_dict() for r in results]}
+
     def info(self) -> dict[str, Any]:
-        return {"root": str(self.root), "name": self.root.name, "model": self.provider.label,
+        return {"checks": [{"name": c.name, "command": c.command} for c in self.ctx.checks()],
+                "verified": self.ctx.is_verified if self.ctx.file_state.changes else None,
+                "root": str(self.root), "name": self.root.name, "model": self.provider.label,
                 "mode": self.permissions.mode, "modes": list(MODES), "providers": list(PROVIDERS),
                 "cost": self.cost.report(), "busy": self.busy.locked()}
 
@@ -327,6 +357,8 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/open":
                     state.open_folder(data.get("path", ""))
                     return self._json(200, state.info())
+                if path == "/api/verify":
+                    return self._json(200, state.verify_now())
                 if path == "/api/undo":
                     return self._json(200, {"restored": state.ctx.file_state.undo()})
                 if path == "/api/clear":

@@ -109,3 +109,109 @@ def test_missing_key_raises(monkeypatch):
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     with pytest.raises(ProviderError):
         GroqProvider().client
+
+
+from anvil.providers.openai_provider import retry_delay
+
+
+def test_retry_delay_parsing():
+    assert retry_delay({"retry-after": "7"}, 0) == 7.0
+    assert retry_delay({"x-ratelimit-reset-tokens": "57.375s"}, 0) == 57.375
+    assert retry_delay({"x-ratelimit-reset-tokens": "1m2s"}, 0) == 62.0
+    assert retry_delay({"x-ratelimit-reset-tokens": "250ms"}, 0) == 0.5
+    assert retry_delay({"x-ratelimit-reset-requests": "6h57m36s"}, 3) == 8.0  # too long: fall back to backoff
+    assert retry_delay({}, 2) == 4.0
+
+
+class RateLimited(Exception):
+    status_code = 429
+
+    def __init__(self, headers):
+        super().__init__("429")
+        self.response = type("R", (), {"headers": headers})()
+
+
+class FlakyCompletions:
+    def __init__(self, failures, headers):
+        self.failures, self.headers, self.calls = failures, headers, 0
+
+    def create(self, **params):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise RateLimited(self.headers)
+        return iter([chunk("ok", finish="stop")])
+
+
+def flaky_provider(failures, headers):
+    client = FakeClient([])
+    client.chat.completions = FlakyCompletions(failures, headers)
+    p = OpenAIProvider(client=client)
+    p.sleeps = []
+    p.sleep = p.sleeps.append
+    p.notices = []
+    p.on_notice = p.notices.append
+    return p
+
+
+def test_rate_limit_waits_with_notice_then_succeeds():
+    p = flaky_provider(2, {"retry-after": "3"})
+    assert p.complete("s", [], []).message.content == "ok"
+    assert p.sleeps == [3.0, 3.0] and "rate limit" in p.notices[0]
+
+
+def test_request_quota_exhausted_raises_with_notice():
+    p = flaky_provider(1, {"x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "6h"})
+    with pytest.raises(RateLimited):
+        p.complete("s", [], [])
+    assert "quota used up" in p.notices[0] and p.sleeps == []
+
+
+def test_other_errors_are_not_retried():
+    class Boom(Exception):
+        status_code = 500
+
+    client = FakeClient([])
+    client.chat.completions.create = lambda **kw: (_ for _ in ()).throw(Boom())
+    with pytest.raises(Boom):
+        OpenAIProvider(client=client).complete("s", [], [])
+
+
+def test_malformed_tool_call_is_resampled():
+    class BadGen(Exception):
+        status_code = 400
+        body = {"error": {"code": "tool_use_failed", "failed_generation": "..."}}
+
+    calls = {"n": 0}
+
+    def create(**kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise BadGen("Parsing failed")
+        return iter([chunk("fine", finish="stop")])
+
+    client = FakeClient([])
+    client.chat.completions.create = create
+    p = OpenAIProvider(client=client)
+    notes = []
+    p.on_notice = notes.append
+    assert p.complete("s", [], []).message.content == "fine" and "malformed" in notes[0]
+
+
+def test_bad_request_that_is_not_a_bad_generation_raises():
+    class Bad(Exception):
+        status_code = 400
+
+    client = FakeClient([])
+    client.chat.completions.create = lambda **kw: (_ for _ in ()).throw(Bad("context too long"))
+    with pytest.raises(Bad):
+        OpenAIProvider(client=client).complete("s", [], [])
+
+
+def test_bad_generation_variants():
+    from anvil.providers.openai_provider import is_bad_generation
+
+    class E(Exception):
+        status_code = 400
+    assert is_bad_generation(E("Failed to parse tool call arguments as JSON"))
+    assert is_bad_generation(E("Parsing failed. The model generated output that could not be parsed."))
+    assert not is_bad_generation(E("context_length_exceeded"))

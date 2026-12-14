@@ -37,7 +37,20 @@ The UI (`anvil --ui`) has a file explorer, editor tabs (Monaco), a terminal pane
 chat with Allow/Deny buttons for file changes. It listens on 127.0.0.1 only and every API call
 needs a per-launch token.
 
-In the REPL: `/model`, `/mode`, `/cost`, `/compact`, `/undo`, `/index`, `/clear`, `/help`, `/exit`.
+In the REPL: `/model`, `/mode`, `/cost`, `/compact`, `/undo`, `/verify`, `/index`, `/clear`, `/help`, `/exit`.
+
+## Verification first
+
+Anvil shows its plan as a live checklist, then proves its work with deterministic checks:
+
+- It detects the project's checks (pytest, ruff, npm/pnpm/yarn test/lint/typecheck/build, cargo test,
+  go vet/test, make test), or uses `"verify": ["cmd", ...]` from the config.
+- After any change, the agent cannot finish until the harness itself runs those checks. Failures go
+  back to the model to fix, up to `verify_rounds` times (default 3); then it stops and says so.
+- With no checks found, the model is asked to write a test and run it.
+- Changed test files are compared with their pre-turn state: added skips/xfail/`.only` or fewer
+  assertions are flagged in the summary, so "fixing" a test by weakening it shows up.
+- The UI shows each check run as a card and ends with a Verified / Not verified summary.
 
 ## What makes it good in big repos
 
@@ -52,7 +65,8 @@ deny list with permission modes.
 Optional `.anvil/config.json` in a project (or `~/.config/anvil/config.json`):
 
 ```json
-{"model": "anthropic:claude-opus-5-5", "mode": "ask", "effort": "high", "compact_at": 120000, "max_steps": 60}
+{"model": "anthropic:claude-opus-5-5", "mode": "ask", "effort": "high", "compact_at": 120000, "max_steps": 60,
+ "verify": ["pytest -q"], "verify_rounds": 3}
 ```
 
 Anvil also reads `AGENTS.md`, `CLAUDE.md` or `ANVIL.md` from the project root as instructions.

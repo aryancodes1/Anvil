@@ -41,6 +41,10 @@ CostTracker (cost.py): tokens and dollars per call
   back to `readonly`.
 - **State lives in `.anvil/`** of the project: index, sessions, spill files, optional `config.json`.
 
+- **Verification gate.** The model is not trusted to say it is done: after any change the harness
+  runs the detected checks itself, feeds failures back up to `verify_rounds` times, and compares
+  changed test files with their pre-turn copies to flag added skips or lost assertions.
+
 ## Defaults
 
 | Setting | Default | Change with |

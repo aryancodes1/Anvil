@@ -52,6 +52,7 @@ class Provider(ABC):
         self.model = model or self.default_model
         self.max_tokens = max_tokens
         self.on_text = on_text
+        self.on_notice: Callable[[str], None] | None = None  # e.g. "rate limited, waiting 20s"
         self._client = client
 
     @property
@@ -65,6 +66,10 @@ class Provider(ABC):
 
     @abstractmethod
     def complete(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> Response: ...
+
+    def _notice(self, text: str) -> None:
+        if self.on_notice:
+            self.on_notice(text)
 
     def _emit(self, text: str) -> None:
         if text and self.on_text:

@@ -17,6 +17,7 @@ come from context selection and harness design, not raw model ability.
 | 10 | Unsafe shell | Destructive commands run unasked | Deny list (rm -rf /, curl\|sh, force-push main...), read-only commands auto-allowed, others ask; `readonly`/`auto` modes | `permissions.py` |
 | 11 | Hung commands | A dev server blocks the agent forever | Per-command timeout; whole process group killed | `tools/bash.py` |
 | 12 | Lost work on crash | Session state only in memory | Append-only JSONL sessions; `--resume`; dangling tool calls repaired on load | `session.py` |
+| 13 | Unverified "done" | Agent says it is done without running tests, or makes tests pass by skipping or deleting asserts | Plan shown as a checklist; harness detects the project's checks and runs them itself before the agent may finish; failures loop back (capped); weakened tests flagged | `verify.py`, `tools/workflow.py`, `agent.py` |
 
 ## Sources
 

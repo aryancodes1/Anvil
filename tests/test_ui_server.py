@@ -95,7 +95,7 @@ def test_chat_streams_text_tools_and_done(ui):
     code, raw = req(base, "/api/chat", state, "POST", {"text": "what does main.py do"})
     evs = events(raw)
     kinds = [e["type"] for e in evs]
-    assert code == 200 and kinds == ["tool_start", "tool_end", "done"]
+    assert code == 200 and kinds == ["tool_start", "tool_end", "summary", "done"]
     assert evs[0]["summary"] == "src/main.py" and "print('hi')" in evs[1]["content"]
     assert evs[-1]["text"] == "It prints hi."
 
@@ -193,3 +193,40 @@ def test_open_folder_refused_while_agent_busy(ui, tmp_path_factory):
         assert req(base, "/api/open", state, "POST", {"path": str(tmp_path_factory.mktemp("x"))})[0] == 400
     finally:
         state.busy.release()
+
+
+def test_verify_button_and_info_checks(ui):
+    state, _, base = ui
+    info = json.loads(req(base, "/api/info", state)[1])
+    assert info["checks"] == [] and info["verified"] is None
+    assert "no checks" in json.loads(req(base, "/api/verify", state, "POST", {})[1])["error"]
+    (state.root / ".anvil").mkdir(exist_ok=True)
+    (state.root / ".anvil" / "config.json").write_text(json.dumps({"verify": ["echo ok", "exit 3"]}))
+    state.open_folder(str(state.root))  # reload config
+    r = json.loads(req(base, "/api/verify", state, "POST", {})[1])
+    assert r["passed"] is False and [x["passed"] for x in r["results"]] == [True, False]
+    assert [c["command"] for c in json.loads(req(base, "/api/info", state)[1])["checks"]] == ["echo ok", "exit 3"]
+
+
+def test_chat_streams_plan_verify_and_summary(ui):
+    state, provider, base = ui
+    from anvil.verify import Check
+    state.ctx.config_checks = [Check("ok", "true")]
+    provider.script = [
+        call("update_plan", {"steps": [{"title": "Edit", "status": "in_progress"}, {"title": "Verify", "status": "pending"}]}, id="p"),
+        call("write_file", {"path": "tests/test_new.py", "content": "def test_x():\n    assert True\n"}, id="w"),
+        reply("done"),
+    ]
+    state.permissions.mode = "auto"
+    evs = events(req(base, "/api/chat", state, "POST", {"text": "go"})[1])
+    kinds = [e["type"] for e in evs]
+    assert kinds.index("plan") < kinds.index("verify_start") < kinds.index("verify") < kinds.index("summary")
+    summary = next(e for e in evs if e["type"] == "summary")
+    assert summary["verified"] is True and summary["changed"] == ["tests/test_new.py"]
+    assert summary["tests"] == ["tests/test_new.py"]
+
+
+def test_is_test_path():
+    from anvil.ui.server import is_test_path
+    assert all(map(is_test_path, ["tests/a.py", "test_a.py", "src/a.test.ts", "pkg/a_test.go", "x/__tests__/y.js"]))
+    assert not any(map(is_test_path, ["src/a.py", "testing.md", "src/contest.py"]))
