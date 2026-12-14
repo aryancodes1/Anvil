@@ -37,7 +37,12 @@ anvil --ui                              # VS Code-style UI in your browser
 The UI (`anvil --ui`) has a file explorer, editor tabs (Monaco), a terminal panel and the agent
 chat. Agent edits are written straight to your files and open in the editor as an inline diff
 (green added lines, struck-through removed lines); you press Keep or Undo per file, or Keep all /
-Undo all in the chat. Shell commands still ask first in `ask` mode. It listens on 127.0.0.1 only and every API call
+Undo all in the chat. Shell commands still ask first in `ask` mode.
+
+The Explorer works like VS Code's: right-click for New File, New Folder, Rename (F2 / ↩), Delete
+(⌘⌫ / Delete, to the Trash after a confirmation), Duplicate, Copy Path (⌥⌘C), Copy Relative Path,
+and Reveal in Finder (⌥⌘R); drag files or folders onto a folder to move them. Every operation stays
+inside the open folder. It listens on 127.0.0.1 only and every API call
 needs a per-launch token.
 
 In the REPL: `/model`, `/mode`, `/cost`, `/compact`, `/undo`, `/verify`, `/index`, `/clear`, `/help`, `/exit`.

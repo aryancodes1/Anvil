@@ -283,3 +283,72 @@ def test_is_test_path():
     from anvil.ui.server import is_test_path
     assert all(map(is_test_path, ["tests/a.py", "test_a.py", "src/a.test.ts", "pkg/a_test.go", "x/__tests__/y.js"]))
     assert not any(map(is_test_path, ["src/a.py", "testing.md", "src/contest.py"]))
+
+
+def fs(base, state, **body):
+    status, raw = req(base, "/api/fs", state, "POST", body)
+    return status, json.loads(raw)
+
+
+def test_explorer_create_rename_duplicate(ui):
+    state, provider, base = ui
+    assert fs(base, state, op="create", path="pkg/new.py") == (200, {"path": "pkg/new.py", "dir": False})
+    assert (state.root / "pkg" / "new.py").is_file()
+    assert fs(base, state, op="create", path="docs", dir=True)[0] == 200 and (state.root / "docs").is_dir()
+    status, body = fs(base, state, op="create", path="docs", dir=True)
+    assert status == 400 and "already exists" in body["error"]
+    assert fs(base, state, op="rename", path="pkg/new.py", to="docs/moved.py")[1] == {"from": "pkg/new.py", "to": "docs/moved.py"}
+    assert (state.root / "docs" / "moved.py").is_file() and not (state.root / "pkg" / "new.py").exists()
+    assert fs(base, state, op="rename", path="docs", to="docs/inner")[0] == 400  # folder into itself
+    (state.root / "docs" / "moved.py").write_text("x")
+    assert fs(base, state, op="duplicate", path="docs/moved.py")[1] == {"path": "docs/moved copy.py"}
+    assert fs(base, state, op="duplicate", path="docs/moved.py")[1] == {"path": "docs/moved copy 2.py"}
+    assert fs(base, state, op="duplicate", path="docs")[1] == {"path": "docs copy"}
+    assert (state.root / "docs copy" / "moved.py").read_text() == "x"
+
+
+def test_explorer_stays_inside_workspace(ui, tmp_path_factory):
+    state, provider, base = ui
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "keep.txt").write_text("k")
+    for body in ({"op": "create", "path": "../evil.txt"}, {"op": "create", "path": str(outside / "x")},
+                 {"op": "delete", "path": "../" + outside.name + "/keep.txt"}, {"op": "delete", "path": "."},
+                 {"op": "rename", "path": "src/main.py", "to": "../../x.py"}, {"op": "rename", "path": "", "to": "a"}):
+        assert fs(base, state, **body)[0] == 400, body
+    (state.root / "link").symlink_to(outside)
+    assert fs(base, state, op="create", path="link/inside.txt")[0] == 400
+    assert (outside / "keep.txt").exists() and not (outside / "inside.txt").exists()
+    assert fs(base, state, op="frobnicate", path="src")[0] == 400
+
+
+def test_explorer_delete_goes_to_trash_and_syncs_agent_state(ui, tmp_path_factory, monkeypatch):
+    state, provider, base = ui
+    trash = tmp_path_factory.mktemp("trash")
+    monkeypatch.setattr(state, "trash_dir", lambda: trash)
+    (state.root / "a.py").write_text("old\n")
+    provider.script = [call("read_file", {"path": "a.py"}, id="r"),
+                       call("edit_file", {"path": "a.py", "old_string": "old", "new_string": "new"}, id="e"), reply("ok")]
+    req(base, "/api/chat", state, "POST", {"text": "edit"})
+    assert [r["path"] for r in json.loads(req(base, "/api/reviews", state)[1])["reviews"]] == ["a.py"]
+    fs(base, state, op="rename", path="a.py", to="b.py")  # a pending review follows its file
+    assert [r["path"] for r in json.loads(req(base, "/api/reviews", state)[1])["reviews"]] == ["b.py"]
+    assert not state.ctx.file_state.was_read(state.root / "a.py")
+    status, body = fs(base, state, op="delete", path="b.py")
+    assert status == 200 and (trash / "b.py").read_text() == "new\n" and not (state.root / "b.py").exists()
+    assert json.loads(req(base, "/api/reviews", state)[1])["reviews"] == []
+    (state.root / "b.py").write_text("again")
+    fs(base, state, op="delete", path="b.py")
+    assert (trash / "b 1.py").read_text() == "again"  # no clobbering in the trash
+    fs(base, state, op="delete", path="src")
+    assert (trash / "src" / "main.py").exists()
+    assert fs(base, state, op="delete", path="nope.py")[0] == 400
+
+
+def test_explorer_reveal(ui, monkeypatch):
+    state, provider, base = ui
+    launched = []
+    monkeypatch.setattr(state, "launch", launched.append)
+    assert fs(base, state, op="reveal", path="src/main.py")[0] == 200
+    assert launched and str(state.root / "src" / "main.py") in launched[0] or str(state.root / "src") in launched[0]
+    assert fs(base, state, op="reveal", path="")[0] == 200  # the workspace root
+    assert fs(base, state, op="reveal", path="missing")[0] == 400

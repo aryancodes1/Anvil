@@ -37,6 +37,16 @@
   .node { height: 22px; display: flex; align-items: center; cursor: pointer; white-space: nowrap; padding-right: 8px; }
   .node:hover { background: var(--hover); }
   .node.active { background: var(--select); }
+  .node.sel { outline: 1px solid var(--accent); outline-offset: -1px; }
+  .node.drop, #tree.drop { background: #2a3d50; }
+  #tree { outline: none; min-height: 60px; }
+  .node input { flex: 1; min-width: 0; background: #3c3c3c; color: #ddd; border: 1px solid var(--accent); font: inherit; padding: 0 3px; height: 18px; }
+  #ctx { position: fixed; z-index: 50; display: none; min-width: 220px; background: #252526; border: 1px solid #454545;
+    border-radius: 5px; padding: 4px 0; box-shadow: 0 6px 18px #000a; font-size: 12px; }
+  #ctx .it { display: flex; justify-content: space-between; gap: 24px; padding: 4px 14px; cursor: pointer; }
+  #ctx .it:hover { background: var(--accent); color: #fff; }
+  #ctx .it .k { color: var(--muted); } #ctx .it:hover .k { color: #fff; }
+  #ctx hr { border: 0; border-top: 1px solid #454545; margin: 4px 0; }
   .node .chev { width: 16px; text-align: center; color: var(--muted); font-size: 10px; flex: none; }
   .node .icon { width: 16px; margin-right: 4px; text-align: center; font-size: 11px; flex: none; }
   .node .label { overflow: hidden; text-overflow: ellipsis; }
@@ -183,11 +193,12 @@
 
   <aside id="sidebar">
     <div class="pane-title">Explorer
-      <span class="actions"><button id="open-folder-icon" title="Open Folder… (⌘O)">📂</button><button id="refresh" title="Refresh">⟳</button><button id="collapse" title="Collapse folders">⊟</button></span>
+      <span class="actions"><button id="new-file" title="New File…">＋📄</button><button id="new-folder" title="New Folder…">＋📁</button><button id="open-folder-icon" title="Open Folder… (⌘O)">📂</button><button id="refresh" title="Refresh">⟳</button><button id="collapse" title="Collapse folders">⊟</button></span>
     </div>
     <div class="root-name" id="root-name" title=""></div>
     <button class="open-btn" id="open-folder">Open Folder…</button>
-    <div id="tree"></div>
+    <div id="tree" tabindex="0"></div>
+    <div id="ctx"></div>
   </aside>
 
   <section id="center">
@@ -311,6 +322,14 @@ async function renderDir(path, container, depth) {
     row.className = "node" + (it.path === state.active ? " active" : "");
     row.style.paddingLeft = (8 + depth * 12) + "px";
     row.dataset.path = it.path;
+    row.dataset.dir = it.dir ? "1" : "";
+    row.draggable = true;
+    row.addEventListener("mousedown", () => selectNode(it.path, it.dir));
+    row.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); selectNode(it.path, it.dir); showCtx(e.clientX, e.clientY, it); });
+    row.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/anvil-path", it.path); e.dataTransfer.effectAllowed = "move"; });
+    const dropDir = it.dir ? it.path : parentOf(it.path);
+    row.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("text/anvil-path")) { e.preventDefault(); e.stopPropagation(); markDrop(dropDir); } });
+    row.addEventListener("drop", (e) => { e.preventDefault(); e.stopPropagation(); markDrop(null); moveInto(e.dataTransfer.getData("text/anvil-path"), dropDir); });
     const isOpen = state.open.has(it.path);
     row.innerHTML = it.dir
       ? `<span class="chev">${isOpen ? "▾" : "▸"}</span><span class="label">${esc(it.name)}</span>`
@@ -329,6 +348,145 @@ async function renderDir(path, container, depth) {
     }
   }
 }
+
+/* ---------- explorer file operations ---------- */
+const parentOf = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+const baseName = (p) => p.split("/").pop();
+const joinPath = (dir, name) => (dir ? dir + "/" + name : name);
+function selectNode(path, dir) {
+  state.sel = path ? { path, dir: !!dir } : null;
+  document.querySelectorAll(".node").forEach((n) => n.classList.toggle("sel", n.dataset.path === path));
+}
+function markDrop(dir) {
+  document.querySelectorAll(".node.drop").forEach((n) => n.classList.remove("drop"));
+  $("tree").classList.toggle("drop", dir === "");
+  if (dir) { const n = document.querySelector(`.node[data-path="${CSS.escape(dir)}"]`); if (n) n.classList.add("drop"); }
+}
+async function fsOp(body) {
+  try { return await api("/api/fs", { method: "POST", body: JSON.stringify(body) }); }
+  catch (e) { addMsg("error", e.message); return null; }
+}
+async function afterFsChange() {
+  await renderTree();
+  state.reviews = {}; await loadReviews(); renderReviewCard();
+}
+function retab(from, to) {
+  for (const t of state.tabs) {
+    if (t.path === from || t.path.startsWith(from + "/")) {
+      const was = t.path; t.path = to + t.path.slice(from.length);
+      if (state.active === was) state.active = t.path;
+    }
+  }
+  renderTabs();
+}
+async function moveInto(src, dir) {
+  if (!src || parentOf(src) === dir || src === dir || dir.startsWith(src + "/")) return;
+  const r = await fsOp({ op: "rename", path: src, to: joinPath(dir, baseName(src)) });
+  if (r) { retab(r.from, r.to); if (dir) state.open.add(dir); await afterFsChange(); }
+}
+function inlineInput(afterEl, depthPad, initial, onDone) {
+  const row = document.createElement("div");
+  row.className = "node"; row.style.paddingLeft = depthPad;
+  const input = document.createElement("input");
+  input.value = initial; input.spellcheck = false;
+  row.innerHTML = '<span class="chev"></span>'; row.appendChild(input);
+  if (afterEl) afterEl.after(row); else $("tree").prepend(row);
+  input.focus();
+  const dot = initial.lastIndexOf(".");
+  input.setSelectionRange(0, dot > 0 ? dot : initial.length);
+  let done = false;
+  const finish = async (ok) => { if (done) return; done = true; const v = input.value.trim(); row.remove(); if (ok && v && v !== initial) await onDone(v); };
+  input.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); };
+  input.onblur = () => finish(true);
+}
+async function newEntry(folder) {
+  let dir = state.sel ? (state.sel.dir ? state.sel.path : parentOf(state.sel.path)) : "";
+  if (dir && !state.open.has(dir)) { state.open.add(dir); await renderTree(); }
+  const anchor = dir ? document.querySelector(`.node[data-path="${CSS.escape(dir)}"]`) : null;
+  const depth = dir ? dir.split("/").length : 0;
+  inlineInput(anchor, (8 + depth * 12) + "px", "", async (name) => {
+    const r = await fsOp({ op: "create", path: joinPath(dir, name), dir: folder });
+    if (!r) return;
+    await renderTree();
+    selectNode(r.path, folder);
+    if (!folder) openFile(r.path);
+  });
+}
+function renameEntry(path) {
+  const row = document.querySelector(`.node[data-path="${CSS.escape(path)}"]`);
+  if (!row) return;
+  const pad = row.style.paddingLeft;
+  row.style.display = "none";
+  inlineInput(row, pad, baseName(path), async (name) => {
+    const r = await fsOp({ op: "rename", path, to: joinPath(parentOf(path), name) });
+    if (r) { retab(r.from, r.to); await afterFsChange(); selectNode(r.to, false); }
+  });
+  setTimeout(() => { if (row.isConnected) row.style.display = ""; }, 0);
+}
+async function deleteEntry(path, dir) {
+  if (!confirm(`Move "${baseName(path)}"${dir ? " and its contents" : ""} to the Trash?`)) return;
+  const r = await fsOp({ op: "delete", path });
+  if (!r) return;
+  for (const t of [...state.tabs]) if (t.path === path || t.path.startsWith(path + "/")) { t.dirty = false; closeTab(t.path); }
+  selectNode(null);
+  await afterFsChange();
+}
+async function duplicateEntry(path) {
+  const r = await fsOp({ op: "duplicate", path });
+  if (r) { await renderTree(); selectNode(r.path, false); }
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); }
+  catch { const t = document.createElement("textarea"); t.value = text; document.body.appendChild(t); t.select(); document.execCommand("copy"); t.remove(); }
+}
+const absPath = (rel) => (rel ? state.root + "/" + rel : state.root);
+function showCtx(x, y, it) {
+  const m = $("ctx"), isMac = /Mac/.test(navigator.platform);
+  const k = (mac, other) => (isMac ? mac : other);
+  const items = it ? [
+    !it.dir && ["Open", "", () => openFile(it.path)],
+    ["New File…", "", () => newEntry(false)], ["New Folder…", "", () => newEntry(true)], "-",
+    ["Reveal in Finder", k("⌥⌘R", "Shift+Alt+R"), () => fsOp({ op: "reveal", path: it.path })], "-",
+    ["Copy Path", k("⌥⌘C", "Shift+Alt+C"), () => copyText(absPath(it.path))],
+    ["Copy Relative Path", k("⌥⇧⌘C", "Ctrl+Shift+Alt+C"), () => copyText(it.path)], "-",
+    ["Duplicate", "", () => duplicateEntry(it.path)],
+    ["Rename…", k("↩", "F2"), () => renameEntry(it.path)],
+    ["Delete", k("⌘⌫", "Delete"), () => deleteEntry(it.path, it.dir)],
+  ] : [
+    ["New File…", "", () => newEntry(false)], ["New Folder…", "", () => newEntry(true)], "-",
+    ["Reveal in Finder", "", () => fsOp({ op: "reveal", path: "" })], ["Copy Path", "", () => copyText(state.root)],
+    ["Refresh", "", renderTree],
+  ];
+  m.innerHTML = "";
+  for (const i of items.filter(Boolean)) {
+    if (i === "-") { m.appendChild(document.createElement("hr")); continue; }
+    const el = document.createElement("div");
+    el.className = "it"; el.innerHTML = `<span>${esc(i[0])}</span><span class="k">${esc(i[1])}</span>`;
+    el.onclick = () => { hideCtx(); i[2](); };
+    m.appendChild(el);
+  }
+  m.style.display = "block";
+  m.style.left = Math.min(x, innerWidth - m.offsetWidth - 4) + "px";
+  m.style.top = Math.min(y, innerHeight - m.offsetHeight - 4) + "px";
+}
+function hideCtx() { $("ctx").style.display = "none"; }
+document.addEventListener("mousedown", (e) => { if (!$("ctx").contains(e.target)) hideCtx(); });
+$("tree").addEventListener("contextmenu", (e) => { e.preventDefault(); selectNode(null); showCtx(e.clientX, e.clientY, null); });
+$("tree").addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("text/anvil-path")) { e.preventDefault(); markDrop(""); } });
+$("tree").addEventListener("dragleave", (e) => { if (e.target === $("tree")) markDrop(null); });
+$("tree").addEventListener("drop", (e) => { e.preventDefault(); markDrop(null); moveInto(e.dataTransfer.getData("text/anvil-path"), ""); });
+$("tree").addEventListener("keydown", (e) => {
+  const sel = state.sel; if (!sel) return;
+  const mod = e.metaKey || e.ctrlKey;
+  if (e.key === "F2" || (e.key === "Enter" && /Mac/.test(navigator.platform))) { e.preventDefault(); renameEntry(sel.path); }
+  else if (e.key === "Delete" || (mod && e.key === "Backspace")) { e.preventDefault(); deleteEntry(sel.path, sel.dir); }
+  else if (e.altKey && mod && e.code === "KeyC") { e.preventDefault(); copyText(e.shiftKey ? sel.path : absPath(sel.path)); }
+  else if (e.shiftKey && e.altKey && !mod && e.code === "KeyC") { e.preventDefault(); copyText(absPath(sel.path)); }
+  else if (e.altKey && (mod || e.shiftKey) && e.code === "KeyR") { e.preventDefault(); fsOp({ op: "reveal", path: sel.path }); }
+  else if (e.key === "Enter" && !sel.dir) openFile(sel.path);
+});
+$("new-file").onclick = () => newEntry(false);
+$("new-folder").onclick = () => newEntry(true);
 
 /* ---------- editor + tabs ---------- */
 function loadMonaco() {

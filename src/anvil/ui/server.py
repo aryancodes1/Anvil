@@ -17,14 +17,19 @@ API
   POST /api/approve           {id, answer}  answer a permission request
   POST /api/model             {spec}  switch provider/model
   POST /api/mode              {mode}
+  POST /api/fs {op: create|rename|delete|duplicate|reveal, path, to?, dir?}
   POST /api/review {path, action: keep|undo} | /api/undo | /api/clear
   GET  /api/reviews  pending agent edits with their original content
 """
 from __future__ import annotations
 
 import json
+import os
 import queue
 import secrets
+import shutil
+import subprocess
+import sys
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -271,6 +276,119 @@ class UIState:
         if self.ctx.file_state.was_read(p):
             self.ctx.file_state.mark(p, content)  # the user's save is the new truth for the agent
 
+    # ---- Explorer file operations (always inside the workspace) ----
+    def _ws_path(self, rel: str, *, allow_root: bool = False) -> Path:
+        """A workspace path without following a final symlink (so deleting a link removes the link)."""
+        if not rel or not rel.strip():
+            if allow_root:
+                return self.root
+            raise ToolError("path is required")
+        if Path(rel).is_absolute():
+            raise ToolError("use a path relative to the workspace")
+        p = Path(os.path.normpath(self.root / rel))
+        if p == self.root:
+            if allow_root:
+                return p
+            raise ToolError("that is the workspace folder itself")
+        if not p.is_relative_to(self.root) or not p.parent.resolve().is_relative_to(self.root):
+            raise ToolError(f"outside the workspace: {rel}")
+        return p
+
+    def _rel(self, p: Path) -> str:
+        return str(p.relative_to(self.root))
+
+    def create(self, rel: str, folder: bool = False) -> dict[str, Any]:
+        p = self._ws_path(rel)
+        if p.exists() or p.is_symlink():
+            raise ToolError(f"already exists: {rel}")
+        if folder:
+            p.mkdir(parents=True)
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.touch()
+        return {"path": self._rel(p), "dir": folder}
+
+    def rename(self, src: str, dst: str) -> dict[str, Any]:
+        """Rename or move (drag-and-drop). The target must not exist."""
+        a, b = self._ws_path(src), self._ws_path(dst)
+        if not (a.exists() or a.is_symlink()):
+            raise ToolError(f"not found: {src}")
+        if b.exists() or b.is_symlink():
+            raise ToolError(f"already exists: {dst}")
+        if a.is_dir() and not a.is_symlink() and b.is_relative_to(a):
+            raise ToolError("cannot move a folder into itself")
+        b.parent.mkdir(parents=True, exist_ok=True)
+        a.rename(b)
+        self._moved(a, b)
+        return {"from": self._rel(a), "to": self._rel(b)}
+
+    def delete(self, rel: str) -> dict[str, Any]:
+        """Send to the system Trash where there is one (macOS ~/.Trash); else to .anvil/trash."""
+        p = self._ws_path(rel)
+        if not (p.exists() or p.is_symlink()):
+            raise ToolError(f"not found: {rel}")
+        trash = self.trash_dir()
+        trash.mkdir(parents=True, exist_ok=True)
+        target = trash / p.name
+        n = 1
+        while target.exists() or target.is_symlink():
+            target = trash / f"{p.stem} {n}{p.suffix}" if not p.is_dir() else trash / f"{p.name} {n}"
+            n += 1
+        shutil.move(str(p), str(target))
+        self._moved(p, None)
+        return {"path": rel, "trash": str(target)}
+
+    def trash_dir(self) -> Path:
+        mac = Path.home() / ".Trash"
+        return mac if sys.platform == "darwin" and mac.is_dir() else self.ctx.state_dir / "trash"
+
+    def duplicate(self, rel: str) -> dict[str, Any]:
+        p = self._ws_path(rel)
+        if not p.exists():
+            raise ToolError(f"not found: {rel}")
+        stem, suffix = (p.name, "") if p.is_dir() else (p.stem, p.suffix)
+        n, target = 1, p.with_name(f"{stem} copy{suffix}")
+        while target.exists():
+            n += 1
+            target = p.with_name(f"{stem} copy {n}{suffix}")
+        if p.is_dir():
+            shutil.copytree(p, target, symlinks=True)
+        else:
+            shutil.copy2(p, target)
+        return {"path": self._rel(target)}
+
+    def reveal(self, rel: str) -> dict[str, Any]:
+        p = self._ws_path(rel, allow_root=True)
+        if not p.exists():
+            raise ToolError(f"not found: {rel}")
+        if sys.platform == "darwin":
+            cmd = ["open", "-R", str(p)]
+        elif sys.platform.startswith("win"):
+            cmd = ["explorer", "/select,", str(p)]
+        else:
+            cmd = ["xdg-open", str(p if p.is_dir() else p.parent)]
+        self.launch(cmd)
+        return {"path": rel, "absolute": str(p)}
+
+    @staticmethod
+    def launch(cmd: list[str]) -> None:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _moved(self, old: Path, new: Path | None) -> None:
+        """Keep the agent's file memory and pending reviews in step with a move or delete."""
+        fs = self.ctx.file_state
+        for key in list(fs._seen):
+            if key == str(old) or key.startswith(str(old) + os.sep):
+                fs._seen.pop(key)  # the agent must re-read before editing
+        for key in list(self.reviews):
+            if key == str(old) or key.startswith(str(old) + os.sep):
+                original = self.reviews.pop(key)
+                if new is not None:
+                    self.reviews[str(new) + key[len(str(old)):]] = original
+        fs.checkpoints = [c for c in fs.checkpoints if not (c[0] == str(old) or c[0].startswith(str(old) + os.sep))]
+        self._ckpt_seen = len(fs.checkpoints)
+        fs.changes += 1
+
     def run(self, command: str) -> dict[str, Any]:
         # The terminal is the user's own hand on the shell: no permission prompt, deny list still applies.
         from ..permissions import is_denied
@@ -417,6 +535,19 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._json(200, state.info())
                 if path == "/api/verify":
                     return self._json(200, state.verify_now())
+                if path == "/api/fs":
+                    op = data.get("op")
+                    if op == "create":
+                        return self._json(200, state.create(data.get("path", ""), bool(data.get("dir"))))
+                    if op == "rename":
+                        return self._json(200, state.rename(data.get("path", ""), data.get("to", "")))
+                    if op == "delete":
+                        return self._json(200, state.delete(data.get("path", "")))
+                    if op == "duplicate":
+                        return self._json(200, state.duplicate(data.get("path", "")))
+                    if op == "reveal":
+                        return self._json(200, state.reveal(data.get("path", "")))
+                    return self._json(400, {"error": "op must be create, rename, delete, duplicate or reveal"})
                 if path == "/api/review":
                     return self._json(200, state.review(data.get("path", ""), data.get("action", "")))
                 if path == "/api/undo":
@@ -428,7 +559,7 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/clear":
                     state.clear()
                     return self._json(200, {"ok": True})
-            except (ToolError, ProviderError) as e:
+            except (ToolError, ProviderError, OSError) as e:
                 return self._json(400, {"error": str(e)})
             self._json(404, {"error": "not found"})
 
