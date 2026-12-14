@@ -10,7 +10,7 @@ git clone <this repo> anvil && cd anvil
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 ```
 
-Set a key for at least one provider:
+Set a key for at least one provider (in your shell, or in a `.env` file in the project or `~/.config/anvil/.env`):
 
 ```bash
 export ANTHROPIC_API_KEY=...   # or: ant auth login
@@ -20,6 +20,8 @@ export GROQ_API_KEY=...
 
 ## Use
 
+![Anvil UI](docs/ui-screenshot.jpg)
+
 ```bash
 cd your-project
 anvil                                   # interactive
@@ -28,7 +30,12 @@ anvil -m groq:openai/gpt-oss-120b       # pick provider:model
 anvil -m anthropic:claude-sonnet-5-5 --effort medium
 anvil --mode auto                       # no approval prompts (deny list still applies)
 anvil --resume                          # continue the last session
+anvil --ui                              # VS Code-style UI in your browser
 ```
+
+The UI (`anvil --ui`) has a file explorer, editor tabs (Monaco), a terminal panel and the agent
+chat with Allow/Deny buttons for file changes. It listens on 127.0.0.1 only and every API call
+needs a per-launch token.
 
 In the REPL: `/model`, `/mode`, `/cost`, `/compact`, `/undo`, `/index`, `/clear`, `/help`, `/exit`.
 

@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Anvil</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #1e1e1e; --side: #252526; --act: #333333; --tabs: #2d2d2d; --tab-active: #1e1e1e;
+    --border: #3c3c3c; --text: #cccccc; --muted: #8b8b8b; --accent: #007acc; --hover: #2a2d2e;
+    --select: #37373d; --input: #3c3c3c; --red: #f48771; --green: #89d185; --yellow: #cca700;
+    --mono: Menlo, Monaco, "SF Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow: hidden; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  #app { display: grid; height: 100vh;
+    grid-template-rows: 30px 1fr 22px;
+    grid-template-columns: 48px var(--side-w, 240px) 1fr var(--chat-w, 380px); }
+  #app > * { min-height: 0; }
+  #title { grid-column: 1 / -1; background: #3c3c3c; display: flex; align-items: center;
+    justify-content: center; font-size: 12px; color: #c5c5c5; position: relative; }
+  #title .brand { position: absolute; left: 12px; font-weight: 600; color: #fff; }
+  #activity { background: var(--act); display: flex; flex-direction: column; align-items: center; padding-top: 4px; }
+  #activity button { width: 48px; height: 48px; border: 0; background: none; opacity: .6;
+    border-left: 2px solid transparent; display: flex; align-items: center; justify-content: center; }
+  #activity button.on { opacity: 1; border-left-color: #fff; }
+  #activity svg { width: 24px; height: 24px; stroke: #fff; fill: none; stroke-width: 1.5; }
+  #sidebar { background: var(--side); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-width: 0; }
+  .pane-title { height: 35px; padding: 0 12px 0 20px; display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: #bbbbbb; flex: none; }
+  .pane-title .actions button { background: none; border: 0; padding: 2px 4px; opacity: .7; }
+  .pane-title .actions button:hover { opacity: 1; }
+  .root-name { padding: 2px 8px 4px 12px; font-weight: 700; font-size: 11px; text-transform: uppercase; }
+  #tree { overflow: auto; flex: 1; padding-bottom: 12px; }
+  .node { height: 22px; display: flex; align-items: center; cursor: pointer; white-space: nowrap; padding-right: 8px; }
+  .node:hover { background: var(--hover); }
+  .node.active { background: var(--select); }
+  .node .chev { width: 16px; text-align: center; color: var(--muted); font-size: 10px; flex: none; }
+  .node .icon { width: 16px; margin-right: 4px; text-align: center; font-size: 11px; flex: none; }
+  .node .label { overflow: hidden; text-overflow: ellipsis; }
+  #center { display: grid; grid-template-rows: 35px 1fr var(--term-h, 220px); min-width: 0; min-height: 0; }
+  #tabs { background: var(--tabs); display: flex; overflow-x: auto; overflow-y: hidden; }
+  #tabs::-webkit-scrollbar { height: 3px; }
+  .tab { display: flex; align-items: center; gap: 6px; padding: 0 10px 0 12px; height: 35px; cursor: pointer;
+    background: var(--tabs); color: #969696; border-right: 1px solid #252526; white-space: nowrap; flex: none; }
+  .tab.active { background: var(--tab-active); color: #fff; box-shadow: inset 0 1px 0 var(--accent); }
+  .tab .x { width: 18px; height: 18px; display: flex; align-items: center; justify-content: center; border-radius: 3px;
+    opacity: 0; font-size: 14px; }
+  .tab:hover .x, .tab.active .x, .tab.dirty .x { opacity: 1; }
+  .tab .x:hover { background: #ffffff1f; }
+  .tab.dirty .x::before { content: "●"; font-size: 10px; }
+  .tab.dirty .x span { display: none; }
+  .tab.dirty .x:hover::before { content: ""; }
+  .tab.dirty .x:hover span { display: inline; }
+  #editor-wrap { position: relative; min-height: 0; }
+  #editor, #fallback { position: absolute; inset: 0; }
+  #fallback { display: none; width: 100%; height: 100%; background: var(--bg); color: var(--text); border: 0;
+    padding: 10px 14px; font: 13px/1.5 var(--mono); resize: none; outline: none; tab-size: 4; }
+  #welcome { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    color: #5a5a5a; gap: 10px; pointer-events: none; }
+  #welcome .big { font-size: 64px; font-weight: 200; letter-spacing: -2px; color: #3a3a3a; }
+  #welcome .keys { font-size: 12px; line-height: 2; text-align: center; color: #6b6b6b; }
+  #panel { border-top: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; background: var(--bg); position: relative; }
+  .resize-y { position: absolute; top: -3px; left: 0; right: 0; height: 6px; cursor: row-resize; z-index: 5; }
+  .panel-tabs { height: 35px; display: flex; align-items: center; gap: 18px; padding: 0 16px; font-size: 11px;
+    text-transform: uppercase; color: var(--muted); flex: none; }
+  .panel-tabs .on { color: #e7e7e7; border-bottom: 1px solid #e7e7e7; padding-bottom: 4px; }
+  .panel-tabs .spacer { flex: 1; }
+  .panel-tabs button { background: none; border: 0; color: var(--muted); }
+  #term { flex: 1; overflow: auto; padding: 4px 16px 8px; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break: break-all; }
+  #term .cmd { color: #e7e7e7; } #term .err { color: var(--red); } #term .prompt { color: var(--green); }
+  #term-input-row { display: flex; align-items: center; padding: 0 16px 8px; font: 12px var(--mono); flex: none; }
+  #term-input-row .prompt { color: var(--green); white-space: nowrap; margin-right: 6px; }
+  #term-input { flex: 1; background: transparent; border: 0; outline: none; color: #e7e7e7; font: inherit; }
+  #chat { background: var(--side); border-left: 1px solid var(--border); display: flex; flex-direction: column; min-width: 0; position: relative; }
+  .resize-x { position: absolute; top: 0; bottom: 0; left: -3px; width: 6px; cursor: col-resize; z-index: 5; }
+  .chat-controls { display: flex; gap: 6px; padding: 0 12px 8px; flex: none; }
+  .chat-controls input, .chat-controls select { background: var(--input); color: var(--text); border: 1px solid transparent;
+    border-radius: 2px; height: 24px; padding: 0 6px; font: 12px inherit; min-width: 0; }
+  .chat-controls input { flex: 1; }
+  .chat-controls input:focus, .chat-controls select:focus, #prompt:focus { outline: 1px solid var(--accent); }
+  #messages { flex: 1; overflow: auto; padding: 4px 12px 12px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { line-height: 1.5; word-wrap: break-word; }
+  .msg.user { background: #2b2b2b; border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; white-space: pre-wrap; }
+  .msg.assistant { white-space: pre-wrap; }
+  .msg.assistant code { font-family: var(--mono); font-size: 12px; background: #ffffff14; padding: 1px 4px; border-radius: 3px; }
+  .msg.assistant pre { background: #1a1a1a; border: 1px solid var(--border); padding: 8px; border-radius: 4px; overflow: auto;
+    font: 12px/1.45 var(--mono); white-space: pre; }
+  .msg.notice { color: var(--muted); font-size: 12px; }
+  .msg.error { color: var(--red); font-size: 12px; white-space: pre-wrap; }
+  .tool { font: 12px var(--mono); border-left: 2px solid #555; padding: 2px 0 2px 8px; color: #b9b9b9; cursor: pointer; }
+  .tool .name { color: #4fc1ff; }
+  .tool.err { border-left-color: var(--red); }
+  .tool.ok { border-left-color: #3c8d3c; }
+  .tool .out { display: none; margin-top: 4px; color: #9d9d9d; white-space: pre-wrap; max-height: 260px; overflow: auto;
+    background: #1a1a1a; padding: 6px; border-radius: 3px; }
+  .tool.open .out { display: block; }
+  .perm { border: 1px solid var(--yellow); border-radius: 6px; padding: 8px 10px; background: #2f2a1a; }
+  .perm .what { font: 12px var(--mono); white-space: pre-wrap; margin: 6px 0 8px; max-height: 160px; overflow: auto; }
+  .perm button { border: 0; border-radius: 2px; padding: 4px 10px; margin-right: 6px; background: #3a3d41; }
+  .perm button.primary { background: var(--accent); color: #fff; }
+  .composer { padding: 8px 12px 12px; flex: none; }
+  #prompt { width: 100%; min-height: 62px; max-height: 220px; resize: vertical; background: var(--input); color: var(--text);
+    border: 1px solid transparent; border-radius: 4px; padding: 8px; font: 13px/1.4 inherit; }
+  .composer .row { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; color: var(--muted); font-size: 11px; }
+  #send { background: var(--accent); color: #fff; border: 0; border-radius: 2px; padding: 4px 14px; }
+  #send:disabled { opacity: .5; cursor: default; }
+  #status { grid-column: 1 / -1; background: var(--accent); color: #fff; display: flex; align-items: center; gap: 16px;
+    padding: 0 10px; font-size: 12px; white-space: nowrap; overflow: hidden; }
+  #status .right { margin-left: auto; display: flex; gap: 16px; }
+  .spin { display: inline-block; width: 10px; height: 10px; border: 2px solid #fff6; border-top-color: #fff; border-radius: 50%;
+    animation: spin .8s linear infinite; vertical-align: -1px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: #79797966; }
+  ::-webkit-scrollbar-corner { background: transparent; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="title"><span class="brand">Anvil</span><span id="title-text">Anvil</span></div>
+
+  <nav id="activity">
+    <button class="on" title="Explorer"><svg viewBox="0 0 24 24"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5"/></svg></button>
+    <button title="Agent" id="focus-chat"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg></button>
+  </nav>
+
+  <aside id="sidebar">
+    <div class="pane-title">Explorer
+      <span class="actions"><button id="refresh" title="Refresh">⟳</button><button id="collapse" title="Collapse folders">⊟</button></span>
+    </div>
+    <div class="root-name" id="root-name"></div>
+    <div id="tree"></div>
+  </aside>
+
+  <section id="center">
+    <div id="tabs"></div>
+    <div id="editor-wrap">
+      <div id="editor"></div>
+      <textarea id="fallback" spellcheck="false"></textarea>
+      <div id="welcome"><div class="big">Anvil</div>
+        <div class="keys">Open a file from the Explorer<br>⌘S / Ctrl+S save · ⌘J / Ctrl+J toggle terminal<br>Ask the agent on the right</div></div>
+    </div>
+    <div id="panel">
+      <div class="resize-y" id="resize-term"></div>
+      <div class="panel-tabs"><span class="on">Terminal</span><span class="spacer"></span>
+        <button id="term-clear" title="Clear">⌫</button></div>
+      <div id="term"></div>
+      <div id="term-input-row"><span class="prompt" id="term-prompt">$</span><input id="term-input" autocomplete="off" spellcheck="false" placeholder="type a command and press Enter"></div>
+    </div>
+  </section>
+
+  <aside id="chat">
+    <div class="resize-x" id="resize-chat"></div>
+    <div class="pane-title">Agent
+      <span class="actions"><button id="undo" title="Undo last agent file change">↶</button><button id="new-chat" title="New conversation">＋</button></span>
+    </div>
+    <div class="chat-controls">
+      <input id="model" list="models" title="provider:model" spellcheck="false">
+      <datalist id="models">
+        <option value="groq:openai/gpt-oss-20b"><option value="groq:openai/gpt-oss-120b">
+        <option value="anthropic:claude-opus-5-5"><option value="anthropic:claude-sonnet-5-5"><option value="anthropic:claude-haiku-5-5">
+        <option value="openai:gpt-6-astra">
+      </datalist>
+      <select id="mode" title="Permission mode"></select>
+    </div>
+    <div id="messages"></div>
+    <div class="composer">
+      <textarea id="prompt" placeholder="Ask Anvil to build, fix or explain something…  (Enter to send, Shift+Enter for newline)"></textarea>
+      <div class="row"><span id="chat-hint"></span><button id="send">Send</button></div>
+    </div>
+  </aside>
+
+  <footer id="status">
+    <span id="st-branch">⎇ anvil</span><span id="st-busy"></span>
+    <span class="right"><span id="st-pos"></span><span id="st-lang"></span><span id="st-model"></span><span id="st-cost"></span></span>
+  </footer>
+</div>
+
+<script>
+const TOKEN = "__ANVIL_TOKEN__";
+const $ = (id) => document.getElementById(id);
+const state = { tabs: [], active: null, open: new Set([""]), monaco: null, editor: null, busy: false,
+                termHistory: [], termIdx: 0 };
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { "X-Anvil-Token": TOKEN, "Content-Type": "application/json", ...(opts.headers || {}) } });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+/* ---------- info / status ---------- */
+function costLabel(report) {
+  const dollars = report.match(/\$[\d.]+/);
+  const io = report.match(/in ([\d,]+) \| out ([\d,]+)/);
+  const tokens = io ? `${io[1]} in · ${io[2]} out` : "";
+  return dollars && !report.includes("partial") ? dollars[0] : tokens;
+}
+async function loadInfo() {
+  const info = await api("/api/info");
+  $("root-name").textContent = info.name;
+  $("title-text").textContent = info.name + " — Anvil";
+  $("model").value = info.model;
+  $("st-model").textContent = info.model;
+  $("st-cost").textContent = costLabel(info.cost);
+  const sel = $("mode");
+  if (!sel.options.length) info.modes.forEach((m) => sel.add(new Option(m, m)));
+  sel.value = info.mode;
+}
+
+/* ---------- explorer ---------- */
+const ICONS = { py: ["#3572A5", "py"], js: ["#f1e05a", "js"], ts: ["#3178c6", "ts"], tsx: ["#3178c6", "tsx"], jsx: ["#f1e05a", "jsx"],
+  json: ["#cbcb41", "{}"], md: ["#519aba", "M"], html: ["#e44d26", "<>"], css: ["#563d7c", "#"], go: ["#00ADD8", "go"],
+  rs: ["#dea584", "rs"], java: ["#b07219", "J"], rb: ["#701516", "rb"], sh: ["#89e051", "$"], toml: ["#9c4221", "⚙"], yml: ["#cb171e", "y"], yaml: ["#cb171e", "y"] };
+function fileIcon(name) {
+  const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+  const [color, label] = ICONS[ext] || ["#8b8b8b", "·"];
+  return `<span class="icon" style="color:${color}">${label}</span>`;
+}
+async function renderTree() {
+  const tree = $("tree");
+  tree.innerHTML = "";
+  await renderDir("", tree, 0);
+}
+async function renderDir(path, container, depth) {
+  let items;
+  try { items = await api("/api/tree?path=" + encodeURIComponent(path)); } catch (e) { return; }
+  for (const it of items) {
+    const row = document.createElement("div");
+    row.className = "node" + (it.path === state.active ? " active" : "");
+    row.style.paddingLeft = (8 + depth * 12) + "px";
+    row.dataset.path = it.path;
+    const isOpen = state.open.has(it.path);
+    row.innerHTML = it.dir
+      ? `<span class="chev">${isOpen ? "▾" : "▸"}</span><span class="label">${esc(it.name)}</span>`
+      : `<span class="chev"></span>${fileIcon(it.name)}<span class="label">${esc(it.name)}</span>`;
+    container.appendChild(row);
+    if (it.dir) {
+      const kids = document.createElement("div");
+      container.appendChild(kids);
+      row.onclick = async () => {
+        if (state.open.has(it.path)) { state.open.delete(it.path); kids.innerHTML = ""; row.querySelector(".chev").textContent = "▸"; }
+        else { state.open.add(it.path); row.querySelector(".chev").textContent = "▾"; await renderDir(it.path, kids, depth + 1); }
+      };
+      if (isOpen) await renderDir(it.path, kids, depth + 1);
+    } else {
+      row.onclick = () => openFile(it.path);
+    }
+  }
+}
+
+/* ---------- editor + tabs ---------- */
+function loadMonaco() {
+  return new Promise((resolve) => {
+    const s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js";
+    s.onload = () => {
+      window.require.config({ paths: { vs: "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs" } });
+      window.require(["vs/editor/editor.main"], () => resolve(window.monaco), () => resolve(null));
+    };
+    s.onerror = () => resolve(null);
+    document.head.appendChild(s);
+    setTimeout(() => resolve(window.monaco || null), 8000);
+  });
+}
+async function initEditor() {
+  const monaco = await loadMonaco();
+  if (monaco) {
+    state.monaco = monaco;
+    state.editor = monaco.editor.create($("editor"), { theme: "vs-dark", automaticLayout: true, fontSize: 13,
+      minimap: { enabled: true }, scrollBeyondLastLine: false, renderWhitespace: "selection", model: null });
+    state.editor.onDidChangeCursorPosition((e) => { $("st-pos").textContent = `Ln ${e.position.lineNumber}, Col ${e.position.column}`; });
+    state.editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, saveActive);
+  } else {
+    $("fallback").oninput = () => { const t = activeTab(); if (t) { t.text = $("fallback").value; markDirty(t, true); } };
+  }
+}
+const activeTab = () => state.tabs.find((t) => t.path === state.active);
+async function openFile(path, { reload = false } = {}) {
+  let tab = state.tabs.find((t) => t.path === path);
+  if (!tab || reload) {
+    let data;
+    try { data = await api("/api/file?path=" + encodeURIComponent(path)); }
+    catch (e) { addMsg("error", `Cannot open ${path}: ${e.message}`); return; }
+    if (!tab) { tab = { path, dirty: false }; state.tabs.push(tab); }
+    tab.saved = data.content;
+    if (state.monaco) {
+      if (tab.model) tab.model.setValue(data.content);
+      else {
+        tab.model = state.monaco.editor.createModel(data.content, undefined, state.monaco.Uri.file("/" + path));
+        tab.model.onDidChangeContent(() => markDirty(tab, tab.model.getValue() !== tab.saved));
+      }
+    } else tab.text = data.content;
+    markDirty(tab, false);
+  }
+  activate(path);
+}
+function activate(path) {
+  state.active = path;
+  const tab = activeTab();
+  $("welcome").style.display = tab ? "none" : "flex";
+  if (state.monaco) {
+    state.editor.setModel(tab ? tab.model : null);
+    $("st-lang").textContent = tab ? tab.model.getLanguageId() : "";
+  } else {
+    $("fallback").style.display = tab ? "block" : "none";
+    $("fallback").value = tab ? tab.text : "";
+  }
+  document.querySelectorAll(".node").forEach((n) => n.classList.toggle("active", n.dataset.path === path));
+  renderTabs();
+}
+function renderTabs() {
+  const bar = $("tabs");
+  bar.innerHTML = "";
+  for (const t of state.tabs) {
+    const el = document.createElement("div");
+    const name = t.path.split("/").pop();
+    el.className = "tab" + (t.path === state.active ? " active" : "") + (t.dirty ? " dirty" : "");
+    el.title = t.path;
+    el.innerHTML = `${fileIcon(name)}<span>${esc(name)}</span><span class="x"><span>×</span></span>`;
+    el.onclick = () => activate(t.path);
+    el.querySelector(".x").onclick = (e) => { e.stopPropagation(); closeTab(t.path); };
+    bar.appendChild(el);
+  }
+}
+function markDirty(tab, dirty) { if (tab.dirty !== dirty) { tab.dirty = dirty; renderTabs(); } }
+function closeTab(path) {
+  const i = state.tabs.findIndex((t) => t.path === path);
+  if (i < 0) return;
+  const t = state.tabs[i];
+  if (t.dirty && !confirm(`${path} has unsaved changes. Close anyway?`)) return;
+  if (t.model) t.model.dispose();
+  state.tabs.splice(i, 1);
+  if (state.active === path) activate(state.tabs.length ? state.tabs[Math.max(0, i - 1)].path : null);
+  else renderTabs();
+}
+async function saveActive() {
+  const t = activeTab();
+  if (!t) return;
+  const content = t.model ? t.model.getValue() : t.text;
+  try { await api("/api/file", { method: "PUT", body: JSON.stringify({ path: t.path, content }) }); t.saved = content; markDirty(t, false); }
+  catch (e) { addMsg("error", "Save failed: " + e.message); }
+}
+async function refreshAfterAgentEdit() {
+  await renderTree();
+  for (const t of state.tabs) if (!t.dirty) await openFile(t.path, { reload: true });
+  if (state.active) activate(state.active);
+}
+
+/* ---------- terminal ---------- */
+function termWrite(html) { const term = $("term"); term.insertAdjacentHTML("beforeend", html); term.scrollTop = term.scrollHeight; }
+function setCwd(cwd) { const short = cwd.split("/").slice(-2).join("/"); $("term-prompt").textContent = short + " $"; }
+async function runCommand(cmd) {
+  termWrite(`<span class="prompt">${esc($("term-prompt").textContent)}</span> <span class="cmd">${esc(cmd)}</span>\n`);
+  $("term-input").disabled = true;
+  try {
+    const r = await api("/api/run", { method: "POST", body: JSON.stringify({ command: cmd }) });
+    termWrite(`<span class="${r.error ? "err" : ""}">${esc(r.output)}</span>\n`);
+    setCwd(r.cwd);
+    if (/\b(touch|mkdir|rm|mv|cp|git|npm|pnpm|yarn|pip|cargo|go|tee)\b|>/.test(cmd)) renderTree();
+  } catch (e) { termWrite(`<span class="err">${esc(e.message)}</span>\n`); }
+  $("term-input").disabled = false; $("term-input").focus();
+}
+
+/* ---------- chat ---------- */
+function addMsg(kind, text) {
+  const el = document.createElement("div");
+  el.className = "msg " + kind;
+  el.textContent = text;
+  $("messages").appendChild(el);
+  scrollChat();
+  return el;
+}
+function scrollChat() { const m = $("messages"); m.scrollTop = m.scrollHeight; }
+function renderMarkdown(text) {
+  const parts = text.split(/```[\w-]*\n?/);
+  return parts.map((p, i) => i % 2 ? `<pre>${esc(p.replace(/\n$/, ""))}</pre>`
+    : esc(p).replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")).join("");
+}
+function setBusy(b) {
+  state.busy = b;
+  $("send").disabled = b;
+  $("st-busy").innerHTML = b ? '<span class="spin"></span> Agent working…' : "";
+  $("chat-hint").textContent = b ? "working…" : "";
+}
+async function sendChat() {
+  const text = $("prompt").value.trim();
+  if (!text || state.busy) return;
+  $("prompt").value = "";
+  addMsg("user", text);
+  setBusy(true);
+  let current = null, currentText = "", edited = false;
+  const tools = [];
+  const handle = (ev) => {
+    if (ev.type === "text") {
+      if (!current) { current = addMsg("assistant", ""); currentText = ""; }
+      currentText += ev.text; current.innerHTML = renderMarkdown(currentText); scrollChat();
+    } else if (ev.type === "tool_start") {
+      current = null;
+      const el = document.createElement("div");
+      el.className = "tool";
+      el.innerHTML = `<span class="name">${esc(ev.name)}</span> ${esc((ev.summary || "").slice(0, 160))}<div class="out"></div>`;
+      el.onclick = () => el.classList.toggle("open");
+      $("messages").appendChild(el); tools.push(el); scrollChat();
+    } else if (ev.type === "tool_end") {
+      const el = tools[tools.length - 1];
+      if (el) { el.classList.add(ev.is_error ? "err" : "ok"); el.querySelector(".out").textContent = ev.content; }
+      if (["edit_file", "write_file", "bash"].includes(ev.name) && !ev.is_error) edited = true;
+    } else if (ev.type === "permission") {
+      current = null;
+      const card = document.createElement("div");
+      card.className = "perm";
+      card.innerHTML = `<b>Allow ${esc(ev.tool)}?</b><div class="what">${esc(ev.summary)}</div>
+        <button class="primary" data-a="yes">Allow</button><button data-a="always">Always allow ${esc(ev.tool)}</button><button data-a="no">Deny</button>`;
+      card.querySelectorAll("button").forEach((b) => b.onclick = async () => {
+        await api("/api/approve", { method: "POST", body: JSON.stringify({ id: ev.id, answer: b.dataset.a }) });
+        card.innerHTML = `<span style="color:var(--muted)">${esc(ev.tool)}: ${b.dataset.a === "no" ? "denied" : "allowed"}</span>`;
+        card.className = "msg notice";
+      });
+      $("messages").appendChild(card); scrollChat();
+    } else if (ev.type === "compact" || ev.type === "notice") {
+      addMsg("notice", ev.text || `history compacted (${ev.before} → ${ev.after} messages)`);
+    } else if (ev.type === "done") {
+      if (!currentText && ev.text) addMsg("assistant", "").innerHTML = renderMarkdown(ev.text);
+      $("st-cost").textContent = costLabel(ev.cost);
+    } else if (ev.type === "error") {
+      addMsg("error", ev.text);
+    }
+  };
+  try {
+    const res = await fetch("/api/chat", { method: "POST", headers: { "X-Anvil-Token": TOKEN, "Content-Type": "application/json" },
+      body: JSON.stringify({ text }) });
+    if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || res.statusText); }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+        if (chunk.startsWith("data: ")) handle(JSON.parse(chunk.slice(6)));
+      }
+    }
+  } catch (e) { addMsg("error", e.message); }
+  setBusy(false);
+  if (edited) refreshAfterAgentEdit();
+  loadInfo();
+}
+
+/* ---------- resizing ---------- */
+function dragger(handle, onMove) {
+  handle.onmousedown = (e) => {
+    e.preventDefault();
+    const move = (ev) => onMove(ev);
+    const up = () => { document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up); };
+    document.addEventListener("mousemove", move); document.addEventListener("mouseup", up);
+  };
+}
+dragger($("resize-chat"), (e) => { const w = Math.min(Math.max(window.innerWidth - e.clientX, 260), 760); $("app").style.setProperty("--chat-w", w + "px"); });
+dragger($("resize-term"), (e) => { const rect = $("center").getBoundingClientRect(); const h = Math.min(Math.max(rect.bottom - e.clientY, 80), rect.height - 120); $("center").style.setProperty("--term-h", h + "px"); });
+
+/* ---------- wiring ---------- */
+$("send").onclick = sendChat;
+$("prompt").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); } };
+$("term-input").onkeydown = (e) => {
+  const inp = $("term-input");
+  if (e.key === "Enter" && inp.value.trim()) { const c = inp.value; state.termHistory.push(c); state.termIdx = state.termHistory.length; inp.value = ""; runCommand(c); }
+  else if (e.key === "ArrowUp" && state.termIdx > 0) { inp.value = state.termHistory[--state.termIdx]; e.preventDefault(); }
+  else if (e.key === "ArrowDown") { state.termIdx = Math.min(state.termIdx + 1, state.termHistory.length); inp.value = state.termHistory[state.termIdx] || ""; }
+};
+$("term-clear").onclick = () => { $("term").innerHTML = ""; };
+$("refresh").onclick = renderTree;
+$("collapse").onclick = () => { state.open = new Set([""]); renderTree(); };
+$("focus-chat").onclick = () => $("prompt").focus();
+$("model").onchange = async () => { try { await api("/api/model", { method: "POST", body: JSON.stringify({ spec: $("model").value }) }); addMsg("notice", "model: " + $("model").value); } catch (e) { addMsg("error", e.message); } loadInfo(); };
+$("mode").onchange = async () => { await api("/api/mode", { method: "POST", body: JSON.stringify({ mode: $("mode").value }) }); addMsg("notice", "permission mode: " + $("mode").value); };
+$("undo").onclick = async () => { const r = await api("/api/undo", { method: "POST" }); addMsg("notice", r.restored ? "restored " + r.restored : "nothing to undo"); if (r.restored) refreshAfterAgentEdit(); };
+$("new-chat").onclick = async () => { if (state.busy) return; await api("/api/clear", { method: "POST" }); $("messages").innerHTML = ""; addMsg("notice", "new conversation"); };
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveActive(); }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") { e.preventDefault(); const p = $("panel"); const hidden = p.style.display === "none"; p.style.display = hidden ? "flex" : "none"; $("center").style.setProperty("--term-h", hidden ? "220px" : "0px"); }
+});
+window.addEventListener("beforeunload", (e) => { if (state.tabs.some((t) => t.dirty)) { e.preventDefault(); e.returnValue = ""; } });
+
+(async () => {
+  await loadInfo().catch((e) => addMsg("error", e.message));
+  renderTree();
+  api("/api/run", { method: "POST", body: JSON.stringify({ command: "git symbolic-ref --short HEAD 2>/dev/null || echo no-git" }) })
+    .then((r) => { $("st-branch").textContent = "⎇ " + r.output.trim(); }).catch(() => {});
+  $("term-prompt").textContent = "$";
+  addMsg("notice", "Anvil is ready. Ask it to build, fix or explain something in this project.");
+  await initEditor();
+  activate(null);
+})();
+</script>
+</body>
+</html>

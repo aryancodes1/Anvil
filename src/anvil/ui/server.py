@@ -1,0 +1,326 @@
+"""Local VS Code-style web UI for Anvil.
+
+A standard-library HTTP server bound to 127.0.0.1. Every API call must carry
+the per-launch token (X-Anvil-Token header), so other web pages open in the
+browser cannot drive the agent or read files through localhost.
+
+API
+  GET  /                      the page (token injected)
+  GET  /api/info              model, root, mode, providers
+  GET  /api/tree?path=        one directory level (lazy explorer)
+  GET  /api/file?path=        file text
+  PUT  /api/file              {path, content}  save from the editor
+  POST /api/run               {command}  terminal panel (runs via the bash tool)
+  POST /api/chat              {text}  agent turn, streamed as Server-Sent Events
+  POST /api/approve           {id, answer}  answer a permission request
+  POST /api/model             {spec}  switch provider/model
+  POST /api/mode              {mode}
+  POST /api/undo | /api/clear
+"""
+from __future__ import annotations
+
+import json
+import queue
+import secrets
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
+
+from ..agent import Agent, Event
+from ..context import ContextManager
+from ..cost import CostTracker
+from ..index.repomap import RepoIndex
+from ..index.walker import SKIP_DIRS
+from ..permissions import MODES, Permissions
+from ..prompts import build_system_prompt
+from ..providers import PROVIDERS, ProviderError, make_provider
+from ..session import Session
+from ..tools import ToolContext, ToolError, default_registry
+from ..tools.files import read_text, write_text
+
+STATIC = Path(__file__).parent / "static"
+MAX_EDITOR_BYTES = 5_000_000
+PERMISSION_TIMEOUT = 600
+
+
+class UIState:
+    """Everything one UI window shares: workspace, agent, and the chat stream."""
+
+    def __init__(self, root: Path, model: str | None = None, mode: str = "ask",
+                 provider_factory: Callable[..., Any] = make_provider, compact_at: int = 120_000) -> None:
+        self.root = Path(root).resolve()
+        self.token = secrets.token_urlsafe(24)
+        self.provider_factory = provider_factory
+        self.permissions = Permissions(mode, ask=self._ask)
+        self.ctx = ToolContext(root=self.root, permissions=self.permissions)
+        self.registry = default_registry()
+        self.cost = CostTracker()
+        self.index = RepoIndex(self.root, self.ctx.state_dir / "index.json")
+        self.compact_at = compact_at
+        self.events: queue.Queue | None = None  # the open chat stream, if any
+        self.pending: dict[str, dict[str, Any]] = {}  # permission id -> {"event", "answer"}
+        self.busy = threading.Lock()
+        self.provider = self._provider(model)
+        self.agent = self._new_agent()
+
+    # ---- agent wiring ----
+    def _provider(self, spec: str | None):
+        return self.provider_factory(spec, on_text=lambda t: self._push({"type": "text", "text": t}))
+
+    def _new_agent(self) -> Agent:
+        try:
+            self.index.refresh()
+            overview = self.index.overview()
+        except Exception:
+            overview = ""
+        return Agent(self.provider, self.registry, self.ctx, build_system_prompt(self.root, overview),
+                     context=ContextManager(self.compact_at), cost=self.cost,
+                     session=Session(self.ctx.state_dir / "sessions"), on_event=self._on_event)
+
+    def _push(self, event: dict[str, Any]) -> None:
+        q = self.events
+        if q is not None:
+            q.put(event)
+
+    def _on_event(self, ev: Event) -> None:
+        data = dict(ev.data)
+        if ev.kind == "tool_start":
+            tool = self.registry.tools.get(data["name"])
+            data["summary"] = tool.summary(data["args"]) if tool else ""
+        if ev.kind == "tool_end":
+            data["content"] = data["content"][:4000]
+        self._push({"type": ev.kind, **data})
+
+    def _ask(self, tool: str, summary: str) -> str:
+        """Called from the agent thread: ask the browser and wait for the answer."""
+        if self.events is None:
+            return "no"
+        pid = uuid.uuid4().hex[:10]
+        waiter = {"event": threading.Event(), "answer": "no"}
+        self.pending[pid] = waiter
+        self._push({"type": "permission", "id": pid, "tool": tool, "summary": summary[:2000]})
+        waiter["event"].wait(PERMISSION_TIMEOUT)
+        self.pending.pop(pid, None)
+        return waiter["answer"]
+
+    def approve(self, pid: str, answer: str) -> bool:
+        waiter = self.pending.get(pid)
+        if not waiter:
+            return False
+        waiter["answer"] = answer if answer in ("yes", "no", "always") else "no"
+        waiter["event"].set()
+        return True
+
+    def chat(self, text: str) -> queue.Queue:
+        """Start an agent turn in a worker thread; events arrive on the returned queue."""
+        if not self.busy.acquire(blocking=False):
+            raise RuntimeError("the agent is already working")
+        q: queue.Queue = queue.Queue()
+        self.events = q
+
+        def work() -> None:
+            try:
+                result = self.agent.run(text)
+                q.put({"type": "done", "text": result, "cost": self.cost.report()})
+            except Exception as e:
+                q.put({"type": "error", "text": f"{type(e).__name__}: {e}"})
+            finally:
+                self.events = None
+                self.busy.release()
+                q.put(None)
+
+        threading.Thread(target=work, daemon=True).start()
+        return q
+
+    # ---- workspace ----
+    def tree(self, rel: str) -> list[dict[str, Any]]:
+        base = self.ctx.resolve(rel or ".")
+        if not base.is_relative_to(self.root) or not base.is_dir():
+            raise ToolError(f"not a folder in the project: {rel}")
+        items = []
+        for p in base.iterdir():
+            if p.name in SKIP_DIRS or p.name == ".DS_Store":
+                continue
+            items.append({"name": p.name, "path": str(p.relative_to(self.root)), "dir": p.is_dir()})
+        items.sort(key=lambda i: (not i["dir"], i["name"].lower()))
+        return items
+
+    def read(self, rel: str) -> dict[str, Any]:
+        p = self.ctx.resolve(rel)
+        if not p.is_relative_to(self.root) or not p.is_file():
+            raise ToolError(f"not a file in the project: {rel}")
+        if p.stat().st_size > MAX_EDITOR_BYTES:
+            raise ToolError("file too large for the editor")
+        text = read_text(p)
+        return {"path": rel, "content": text}
+
+    def save(self, rel: str, content: str) -> None:
+        p = self.ctx.resolve(rel, for_write=True)
+        write_text(p, content)
+        if self.ctx.file_state.was_read(p):
+            self.ctx.file_state.mark(p, content)  # the user's save is the new truth for the agent
+
+    def run(self, command: str) -> dict[str, Any]:
+        # The terminal is the user's own hand on the shell: no permission prompt, deny list still applies.
+        from ..permissions import is_denied
+        if is_denied(command):
+            return {"output": "refused: command matches the deny list", "error": True, "cwd": str(self.ctx.cwd)}
+        res = self.registry.tools["bash"].run({"command": command}, self.ctx)
+        return {"output": res.content, "error": res.is_error, "cwd": str(self.ctx.cwd)}
+
+    def info(self) -> dict[str, Any]:
+        return {"root": str(self.root), "name": self.root.name, "model": self.provider.label,
+                "mode": self.permissions.mode, "modes": list(MODES), "providers": list(PROVIDERS),
+                "cost": self.cost.report(), "busy": self.busy.locked()}
+
+    def set_model(self, spec: str) -> None:
+        self.provider = self._provider(spec)
+        self.agent.provider = self.provider
+
+    def clear(self) -> None:
+        self.agent = self._new_agent()
+
+
+def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "anvil-ui"
+
+        def log_message(self, *args: Any) -> None:  # keep the terminal quiet
+            pass
+
+        # ---- helpers ----
+        def _json(self, code: int, obj: Any) -> None:
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _body(self) -> dict[str, Any]:
+            n = int(self.headers.get("Content-Length") or 0)
+            if not n:
+                return {}
+            return json.loads(self.rfile.read(n) or b"{}")
+
+        def _local_host(self) -> bool:
+            """Refuse requests whose Host is not localhost (blocks DNS-rebinding attacks)."""
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
+            if host in ("127.0.0.1", "localhost", "::1"):
+                return True
+            self._json(403, {"error": "bad host"})
+            return False
+
+        def _authorized(self) -> bool:
+            if not self._local_host():
+                return False
+            if secrets.compare_digest(self.headers.get("X-Anvil-Token", ""), state.token):
+                return True
+            self._json(403, {"error": "missing or wrong token"})
+            return False
+
+        def _page(self) -> None:
+            html = (STATIC / "index.html").read_text().replace("__ANVIL_TOKEN__", state.token)
+            body = html.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        # ---- routes ----
+        def do_GET(self) -> None:
+            url = urlparse(self.path)
+            if url.path in ("/", "/index.html"):
+                return self._page() if self._local_host() else None
+            if not self._authorized():
+                return
+            q = {k: v[0] for k, v in parse_qs(url.query).items()}
+            try:
+                if url.path == "/api/info":
+                    return self._json(200, state.info())
+                if url.path == "/api/tree":
+                    return self._json(200, state.tree(q.get("path", "")))
+                if url.path == "/api/file":
+                    return self._json(200, state.read(q.get("path", "")))
+            except ToolError as e:
+                return self._json(400, {"error": str(e)})
+            self._json(404, {"error": "not found"})
+
+        def do_PUT(self) -> None:
+            if not self._authorized():
+                return
+            if urlparse(self.path).path != "/api/file":
+                return self._json(404, {"error": "not found"})
+            data = self._body()
+            try:
+                state.save(data.get("path", ""), data.get("content", ""))
+            except ToolError as e:
+                return self._json(400, {"error": str(e)})
+            self._json(200, {"ok": True})
+
+        def do_POST(self) -> None:
+            if not self._authorized():
+                return
+            path = urlparse(self.path).path
+            data = self._body()
+            try:
+                if path == "/api/chat":
+                    return self._stream_chat(data.get("text", ""))
+                if path == "/api/run":
+                    return self._json(200, state.run(data.get("command", "")))
+                if path == "/api/approve":
+                    return self._json(200, {"ok": state.approve(data.get("id", ""), data.get("answer", "no"))})
+                if path == "/api/model":
+                    state.set_model(data.get("spec", ""))
+                    return self._json(200, state.info())
+                if path == "/api/mode":
+                    if data.get("mode") not in MODES:
+                        return self._json(400, {"error": f"mode must be one of {MODES}"})
+                    state.permissions.mode = data["mode"]
+                    return self._json(200, state.info())
+                if path == "/api/undo":
+                    return self._json(200, {"restored": state.ctx.file_state.undo()})
+                if path == "/api/clear":
+                    state.clear()
+                    return self._json(200, {"ok": True})
+            except (ToolError, ProviderError) as e:
+                return self._json(400, {"error": str(e)})
+            self._json(404, {"error": "not found"})
+
+        def _stream_chat(self, text: str) -> None:
+            if not text.strip():
+                return self._json(400, {"error": "empty message"})
+            try:
+                q = state.chat(text)
+            except RuntimeError as e:
+                return self._json(409, {"error": str(e)})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while True:
+                ev = q.get()
+                if ev is None:
+                    break
+                try:
+                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode())
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    break  # browser went away; the agent finishes on its own
+
+    return Handler
+
+
+def serve(state: UIState, host: str = "127.0.0.1", port: int = 7878) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer((host, port), make_handler(state))
+    server.daemon_threads = True
+    return server
+
+
+__all__ = ["UIState", "serve", "make_handler"]

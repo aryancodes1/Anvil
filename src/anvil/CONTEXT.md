@@ -22,7 +22,10 @@ One job: the code. Each module has one responsibility and one test file.
 | `cost.py` | token and dollar tracking | `tests/test_session_cost_prompts.py` |
 | `prompts.py` | system prompt with env, repo overview, AGENTS.md | `tests/test_session_cost_prompts.py` |
 | `agent.py` | the loop: call model, run tools, compact, detect repeats | `tests/test_agent.py` |
-| `cli.py` | REPL, one-shot mode, slash commands, permission prompts | `tests/test_cli.py` |
+| `cli.py` | REPL, one-shot mode, `--ui`, slash commands, permission prompts | `tests/test_cli.py` |
+| `env.py` | load API keys from `.env` files | `tests/test_env.py` |
+| `ui/server.py` | local web UI API: files, terminal, streamed agent chat, approvals | `tests/test_ui_server.py` |
+| `ui/static/index.html` | the VS Code-style page (Monaco editor from CDN, textarea fallback) | browser check |
 
 ## Check
 `.venv/bin/python -m pytest -q` from the repo root passes.

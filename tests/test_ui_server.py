@@ -1,0 +1,161 @@
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import pytest
+from conftest import FakeProvider, call, reply
+
+from anvil.ui.server import UIState, serve
+
+
+@pytest.fixture
+def ui(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "main.py").write_text("print('hi')\n")
+    (tmp_path / "node_modules").mkdir()
+    provider = FakeProvider([])
+
+    def factory(spec, **kw):
+        provider.on_text = kw.get("on_text")
+        provider.spec = spec
+        return provider
+
+    state = UIState(tmp_path, mode="ask", provider_factory=factory)
+    server = serve(state, port=0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    yield state, provider, base
+    server.shutdown()
+    server.server_close()
+
+
+def req(base, path, state, method="GET", body=None, token=True, host=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Anvil-Token"] = state.token
+    if host:
+        headers["Host"] = host
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request(base + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            raw = resp.read().decode()
+            return resp.status, raw
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def events(raw):
+    return [json.loads(line[6:]) for line in raw.split("\n\n") if line.startswith("data: ")]
+
+
+def test_page_has_token_and_api_needs_it(ui):
+    state, _, base = ui
+    code, html = req(base, "/", state, token=False)
+    assert code == 200 and state.token in html and "Explorer" in html
+    assert req(base, "/api/info", state, token=False)[0] == 403
+    assert req(base, "/api/info", state, host="evil.example.com")[0] == 403
+    code, body = req(base, "/api/info", state)
+    info = json.loads(body)
+    assert code == 200 and info["mode"] == "ask" and info["model"] == "fake:fake-1"
+
+
+def test_tree_lists_dirs_first_and_skips_heavy(ui):
+    state, _, base = ui
+    (state.root / "a.txt").write_text("x")
+    items = json.loads(req(base, "/api/tree?path=", state)[1])
+    names = [i["name"] for i in items]
+    assert names == ["src", "a.txt"]
+    assert json.loads(req(base, "/api/tree?path=src", state)[1])[0]["path"] == "src/main.py"
+    assert req(base, "/api/tree?path=..", state)[0] == 400
+
+
+def test_read_and_save_file(ui):
+    state, _, base = ui
+    body = json.loads(req(base, "/api/file?path=src/main.py", state)[1])
+    assert body["content"] == "print('hi')\n"
+    assert req(base, "/api/file", state, "PUT", {"path": "src/main.py", "content": "print(2)\n"})[0] == 200
+    assert (state.root / "src" / "main.py").read_text() == "print(2)\n"
+    assert req(base, "/api/file?path=../etc/passwd", state)[0] == 400
+    assert req(base, "/api/file", state, "PUT", {"path": "/tmp/anvil-outside.txt", "content": "x"})[0] == 400
+
+
+def test_terminal_runs_commands_and_keeps_cwd(ui):
+    state, _, base = ui
+    r = json.loads(req(base, "/api/run", state, "POST", {"command": "cd src && ls"})[1])
+    assert "main.py" in r["output"] and r["cwd"].endswith("src") and not r["error"]
+    assert json.loads(req(base, "/api/run", state, "POST", {"command": "rm -rf /"})[1])["error"]
+
+
+def test_chat_streams_text_tools_and_done(ui):
+    state, provider, base = ui
+    provider.script = [call("read_file", {"path": "src/main.py"}), reply("It prints hi.")]
+    code, raw = req(base, "/api/chat", state, "POST", {"text": "what does main.py do"})
+    evs = events(raw)
+    kinds = [e["type"] for e in evs]
+    assert code == 200 and kinds == ["tool_start", "tool_end", "done"]
+    assert evs[0]["summary"] == "src/main.py" and "print('hi')" in evs[1]["content"]
+    assert evs[-1]["text"] == "It prints hi."
+
+
+def test_chat_permission_round_trip(ui):
+    state, provider, base = ui
+    provider.script = [call("write_file", {"path": "new.txt", "content": "made"}), reply("created")]
+    result = {}
+
+    def chat():
+        result["raw"] = req(base, "/api/chat", state, "POST", {"text": "make new.txt"})[1]
+
+    t = threading.Thread(target=chat)
+    t.start()
+    for _ in range(100):  # wait for the permission request
+        if state.pending:
+            break
+        time.sleep(0.02)
+    pid = next(iter(state.pending))
+    assert json.loads(req(base, "/api/approve", state, "POST", {"id": pid, "answer": "yes"})[1])["ok"]
+    t.join(10)
+    kinds = [e["type"] for e in events(result["raw"])]
+    assert kinds[0] == "tool_start" and "permission" in kinds and kinds[-1] == "done"
+    assert (state.root / "new.txt").read_text() == "made"
+
+
+def test_chat_rejects_empty_and_concurrent(ui):
+    state, _, base = ui
+    assert req(base, "/api/chat", state, "POST", {"text": "  "})[0] == 400
+    state.busy.acquire()
+    try:
+        assert req(base, "/api/chat", state, "POST", {"text": "hi"})[0] == 409
+    finally:
+        state.busy.release()
+
+
+def test_chat_streams_provider_text(ui):
+    state, provider, base = ui
+
+    class Streaming(FakeProvider):
+        def complete(self, system, messages, tools):
+            self.on_text("Hel")
+            self.on_text("lo")
+            return reply("Hello")
+
+    s = Streaming()
+    s.on_text = provider.on_text
+    state.provider = state.agent.provider = s
+    evs = events(req(base, "/api/chat", state, "POST", {"text": "hi"})[1])
+    assert [e.get("text") for e in evs if e["type"] == "text"] == ["Hel", "lo"]
+
+
+def test_model_mode_undo_clear(ui):
+    state, provider, base = ui
+    req(base, "/api/model", state, "POST", {"spec": "groq:openai/gpt-oss-20b"})
+    assert provider.spec == "groq:openai/gpt-oss-20b"
+    assert json.loads(req(base, "/api/mode", state, "POST", {"mode": "auto"})[1])["mode"] == "auto"
+    assert req(base, "/api/mode", state, "POST", {"mode": "nope"})[0] == 400
+    assert json.loads(req(base, "/api/undo", state, "POST", {})[1])["restored"] is None
+    state.agent.messages.append(object())
+    req(base, "/api/clear", state, "POST", {})
+    assert state.agent.messages == []
+    assert req(base, "/api/nope", state, "POST", {})[0] == 404

@@ -20,17 +20,19 @@ Each step's check is its test file; a step is done when `pytest tests/<file>` pa
 | 11 | Sessions, cost, system prompt | `src/anvil/session.py`, `cost.py`, `prompts.py` | `tests/test_session_cost_prompts.py` | done |
 | 12 | Agent loop | `src/anvil/agent.py` | `tests/test_agent.py` | done |
 | 13 | CLI (REPL + one-shot) | `src/anvil/cli.py` | `tests/test_cli.py` | done |
-| 14 | Live smoke test with a real key | `anvil -p "..."` | a real task completes on each provider | waiting on API keys |
+| 14 | Live smoke test with a real key | `anvil -p "..."` | a real task completes | done on Groq `openai/gpt-oss-20b`; Anthropic/OpenAI need keys |
+| 15 | API keys from `.env` | `src/anvil/env.py` | `tests/test_env.py` | done |
+| 16 | VS Code-style web UI (`anvil --ui`) | `src/anvil/ui/` | `tests/test_ui_server.py` + browser check | done |
 
 ## Next steps (not started)
 
 | # | Step | Why |
 |---|---|---|
-| 15 | Parallel read-only tool calls | faster exploration in big repos |
-| 16 | Sub-agent for wide searches (own context, returns a summary) | keeps the main context clean |
-| 17 | MCP client | plug in external tools |
-| 18 | Tree-sitter symbol extraction (optional dependency) | more accurate than regex for C++/Java |
-| 19 | Eval suite on real repos | measure edit success and cost per task |
+| 17 | Parallel read-only tool calls | faster exploration in big repos |
+| 18 | Sub-agent for wide searches (own context, returns a summary) | keeps the main context clean |
+| 19 | MCP client | plug in external tools |
+| 20 | Tree-sitter symbol extraction (optional dependency) | more accurate than regex for C++/Java |
+| 21 | Eval suite on real repos | measure edit success and cost per task |
 
 ## Check
 

@@ -11,6 +11,7 @@ from typing import Any, Callable, TextIO
 from . import __version__
 from .agent import Agent, Event
 from .context import ContextManager
+from .env import load_env
 from .cost import CostTracker
 from .index.repomap import RepoIndex
 from .permissions import MODES, Permissions
@@ -55,6 +56,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-steps", type=int, help="max model calls per request (default 60)")
     ap.add_argument("--compact-at", type=int, help="compact history above this many prompt tokens (default 120000)")
     ap.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], help="Claude effort level")
+    ap.add_argument("--ui", action="store_true", help="open the VS Code-style web UI instead of the terminal REPL")
+    ap.add_argument("--port", type=int, default=7878, help="UI port (default 7878)")
+    ap.add_argument("--no-browser", action="store_true", help="with --ui, do not open a browser")
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("--version", action="version", version=f"anvil {__version__}")
     return ap
@@ -68,6 +72,7 @@ class App:
         self.input_fn = input_fn
         self.provider_factory = provider_factory
         self.root = Path(args.cwd).resolve()
+        load_env(self.root)
         self.cfg = load_config(self.root)
         self.use_color = not args.no_color and out.isatty() and "NO_COLOR" not in os.environ
         mode = args.mode or self.cfg.get("mode", "ask")
@@ -246,8 +251,37 @@ class App:
         return 0
 
 
+def run_ui(args: argparse.Namespace) -> int:
+    from .ui.server import UIState, serve
+
+    root = Path(args.cwd).resolve()
+    load_env(root)
+    cfg = load_config(root)
+    state = UIState(root, model=args.model or cfg.get("model"), mode=args.mode or cfg.get("mode", "ask"),
+                    compact_at=args.compact_at or cfg.get("compact_at", 120_000))
+    server = serve(state, port=args.port)
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    print(f"Anvil UI for {root}\n  {url}\n  model {state.provider.label}, mode {state.permissions.mode}. Ctrl-C to stop.")
+    if not args.no_browser:
+        import webbrowser
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.ui:
+        try:
+            return run_ui(args)
+        except ProviderError as e:
+            print(f"anvil: {e}", file=sys.stderr)
+            return 2
     try:
         app = App(args)
     except ProviderError as e:
