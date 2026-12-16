@@ -158,6 +158,11 @@ machine on your network works, e.g. `http://192.168.1.20:11434`), see the instal
 click one to use it, or type a name and press **Pull** to download it. The server address is
 saved with your settings.
 
+Settings also reads how much memory your computer has and recommends the best models that fit,
+with their exact `ollama pull` names and download sizes (for example `qwen3:14b` on a 16 GB
+Mac). Press **Pull** on one, or click its name to copy it into the box. Each download shows a
+live progress bar with MB/GB done, total and percent, and keeps going if you close Settings.
+
 Anvil talks to Ollama's native API so it can set the context window. Ollama's own default
 silently cuts long prompts. The window is `OLLAMA_NUM_CTX`, default 32768, and `OLLAMA_HOST`
 points Anvil at another machine. Models without native tool calling still work: Anvil describes

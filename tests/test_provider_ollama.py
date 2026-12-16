@@ -166,3 +166,17 @@ def test_not_running_gives_a_clear_error():
     assert list_models(client) == []
     with pytest.raises(ProviderError, match="ollama serve"):
         OllamaProvider(client=client).complete("s", [Message(role="user", content="hi")], [])
+
+
+def test_pull_progress_sums_layers():
+    from anvil.providers.ollama_provider import PullProgress
+    p = PullProgress("qwen3:8b")
+    assert p.to_dict()["percent"] == 0.0 and not p.to_dict()["done"]
+    p.update({"status": "pulling manifest"})
+    p.update({"status": "pulling a", "digest": "a", "total": 800, "completed": 400})
+    p.update({"status": "pulling b", "digest": "b", "total": 200, "completed": 100})
+    d = p.to_dict()
+    assert (d["completed"], d["total"], d["percent"]) == (500, 1000, 50.0)
+    p.update({"status": "success"})
+    d = p.to_dict()
+    assert d["done"] and d["percent"] == 100.0 and d["completed"] == 1000

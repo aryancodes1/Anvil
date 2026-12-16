@@ -24,7 +24,9 @@ API
   GET  /api/settings          which API keys are set (never the keys), Ollama host + models, recent folders
   POST /api/keys              {provider, key}  save a key on this machine ("" removes it)
   POST /api/ollama            {host}  set the Ollama server and list its models
-  POST /api/ollama/pull       {model}  download a model
+  POST /api/ollama/pull       {model}  start downloading a model in the background
+  GET  /api/ollama/pulls      progress of each download (bytes done / total, status, error)
+  POST /api/ollama/forget     {model}  drop a finished or failed download from the list
   POST /api/pick              show the system folder dialog, return the chosen path
   GET  /api/hello             no token: lets the hosted page see that Anvil is running
 
@@ -57,8 +59,8 @@ from ..index.walker import SKIP_DIRS
 from ..permissions import MODES, Permissions
 from ..prompts import build_system_prompt
 from ..providers import PROVIDERS, ProviderError, list_models, make_provider
-from ..providers.ollama_provider import OllamaClient, ollama_host
-from ..settings import KEY_VARS, Settings, pick_folder
+from ..providers.ollama_provider import OllamaClient, PullProgress, ollama_host
+from ..settings import KEY_VARS, Settings, pick_folder, recommend_models, total_ram_gb
 from ..session import Session
 from ..tools import ToolContext, ToolError, default_registry
 from ..tools.files import read_text, write_text
@@ -95,6 +97,7 @@ class UIState:
         self.settings.apply()
         self.allowed_origins = default_origins() if allowed_origins is None else allowed_origins
         self.picker = picker
+        self.pulls: dict[str, PullProgress] = {}  # model downloads, newest last
         self.provider_factory = provider_factory
         self.permissions = Permissions(mode, ask=self._ask, live_edits=True)
         self.registry = default_registry()
@@ -171,7 +174,14 @@ class UIState:
     def settings_info(self, with_models: bool = True) -> dict[str, Any]:
         models = list_models() if with_models else []
         return {"keys": self.settings.key_status(), "ollama": {"host": ollama_host(), "models": models,
-                "running": bool(models) or self._ollama_up()}, "recent": self.settings.recent()}
+                "running": bool(models) or self._ollama_up(), **self.model_picks(models)},
+                "recent": self.settings.recent()}
+
+    def model_picks(self, installed: list[str]) -> dict[str, Any]:
+        """Models to pull that fit this computer's memory, best first."""
+        if not hasattr(self, "_ram"):
+            self._ram = total_ram_gb()
+        return {"ram_gb": round(self._ram) if self._ram else None, "recommended": recommend_models(self._ram, installed)}
 
     @staticmethod
     def _ollama_up() -> bool:
@@ -205,14 +215,40 @@ class UIState:
             models = OllamaClient().models(timeout=3)
         except ProviderError as e:
             raise ToolError(str(e))
-        return {"host": ollama_host(), "models": models, "running": True}
+        return {"host": ollama_host(), "models": models, "running": True, **self.model_picks(models)}
 
     def pull_model(self, name: str) -> dict[str, Any]:
+        """Start downloading a model in the background; follow it with pull_status()."""
         name = name.strip()
         if not name or any(c.isspace() for c in name):
             raise ToolError("type a model name, e.g. qwen2.5-coder:7b")
-        OllamaClient().pull(name)
-        return {"model": name, "models": list_models()}
+        current = self.pulls.get(name)
+        if current and not current.done and not current.error:
+            return current.to_dict()  # already downloading
+        progress = self.pulls[name] = PullProgress(name)
+
+        def work() -> None:
+            try:
+                for chunk in OllamaClient().pull(name):
+                    progress.update(chunk)
+                if not progress.done:
+                    progress.error = "Ollama stopped before the download finished"
+            except Exception as e:
+                progress.error = str(e)
+
+        threading.Thread(target=work, daemon=True).start()
+        return progress.to_dict()
+
+    def pull_status(self) -> dict[str, Any]:
+        pulls = [p.to_dict() for p in self.pulls.values()]
+        finished = any(p["done"] for p in pulls)
+        models = list_models() if finished else []
+        return {"pulls": pulls, **({"models": models, **self.model_picks(models)} if finished else {})}
+
+    def forget_pull(self, name: str) -> None:
+        p = self.pulls.get(name)
+        if p and (p.done or p.error):
+            self.pulls.pop(name)
 
     # ---- agent wiring ----
     def _provider(self, spec: str | None):
@@ -677,6 +713,8 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._json(200, state.browse(q.get("path", "")))
                 if url.path == "/api/settings":
                     return self._json(200, state.settings_info())
+                if url.path == "/api/ollama/pulls":
+                    return self._json(200, state.pull_status())
             except ToolError as e:
                 return self._json(400, {"error": str(e)})
             self._json(404, {"error": "not found"})
@@ -728,6 +766,9 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._json(200, state.set_ollama(str(data.get("host", ""))))
                 if path == "/api/ollama/pull":
                     return self._json(200, state.pull_model(str(data.get("model", ""))))
+                if path == "/api/ollama/forget":
+                    state.forget_pull(str(data.get("model", "")))
+                    return self._json(200, {"ok": True})
                 if path == "/api/verify":
                     return self._json(200, state.verify_now())
                 if path == "/api/stop":

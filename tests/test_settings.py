@@ -80,3 +80,23 @@ def test_pick_folder_result_and_cancel():
     assert pick_folder(run=cancel, platform="darwin") is None
     with pytest.raises(RuntimeError):
         pick_folder(platform="linux", which=lambda n: None)
+
+
+def test_recommend_models_fit_ram_best_first():
+    from anvil.settings import MODEL_PICKS, recommend_models
+    picks = recommend_models(16, installed=["qwen3:14b"])
+    assert [p["name"] for p in picks] == ["qwen3:14b", "qwen2.5-coder:14b", "qwen3:8b", "qwen2.5-coder:7b"]
+    assert picks[0]["best"] and picks[0]["installed"] and not picks[1]["installed"]
+    assert all(p["ram_gb"] <= 16 for p in picks)
+    assert recommend_models(128)[0]["name"] == "gpt-oss:120b"
+    assert recommend_models(4) == [dict(name="qwen2.5-coder:1.5b", size_gb=1.0, ram_gb=4, note=MODEL_PICKS[-1][3], installed=False, best=True)]
+    assert recommend_models(None)[0]["ram_gb"] <= 8  # unknown memory: assume a small laptop
+    assert recommend_models(16, installed=["qwen3:8b:latest"])  # odd names don't break it
+    assert all(":" in tag and " " not in tag for tag, *_ in MODEL_PICKS)  # exact pull names
+
+
+def test_total_ram_reads_sysctl_on_mac():
+    from anvil.settings import total_ram_gb
+    fake = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, str(32 * 1024 ** 3), "")
+    assert total_ram_gb("darwin", run=fake) == 32
+    assert total_ram_gb("darwin", run=lambda *a, **k: 1 / 0) is None

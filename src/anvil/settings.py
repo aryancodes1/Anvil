@@ -110,6 +110,62 @@ class Settings:
         return [p for p in self.data.get("recent", []) if Path(p).is_dir()]
 
 
+# ---- local models that fit this machine ----
+# (tag, download GB, RAM needed GB, what it is). Best first; every tag is an exact `ollama pull` name.
+# RAM needed leaves room for the OS, the editor and a 32k-token context (a Mac lets the GPU use only
+# about 2/3 of memory, so a 14 GB model on a 16 GB Mac would spill to the slow CPU).
+MODEL_PICKS: list[tuple[str, float, int, str]] = [
+    ("gpt-oss:120b", 65, 96, "OpenAI's open model, strongest local option for agent work"),
+    ("qwen3-coder:30b", 19, 32, "Qwen's coding model, fast (mixture of experts), long context"),
+    ("devstral:24b", 14, 24, "Mistral's model built for coding agents"),
+    ("gpt-oss:20b", 14, 24, "OpenAI's open model, reliable tool calls"),
+    ("qwen3:14b", 9.3, 16, "best fit for 16 GB: clean tool calls"),
+    ("qwen2.5-coder:14b", 9.0, 16, "strong code writer for 16 GB"),
+    ("qwen3:8b", 5.2, 12, "good all-rounder with tool calls"),
+    ("qwen2.5-coder:7b", 4.7, 8, "the classic 8 GB coder"),
+    ("qwen3:4b", 2.5, 8, "small, still calls tools"),
+    ("qwen2.5-coder:3b", 1.9, 6, "for small laptops"),
+    ("qwen2.5-coder:1.5b", 1.0, 4, "tiny: quick edits only"),
+]
+
+
+def total_ram_gb(platform: str = sys.platform, run: Callable[..., Any] = subprocess.run) -> float | None:
+    """Physical memory in GB, or None when it can't be read."""
+    try:
+        if platform == "darwin":
+            out = run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5).stdout
+            return int(out.strip()) / 1024 ** 3
+        if platform.startswith("linux"):
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / 1024 ** 2
+        if platform.startswith("win"):
+            import ctypes
+
+            class MemStatus(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            st = MemStatus()
+            st.dwLength = ctypes.sizeof(MemStatus)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))  # type: ignore[attr-defined]
+            return st.ullTotalPhys / 1024 ** 3
+    except Exception:
+        return None
+    return None
+
+
+def recommend_models(ram_gb: float | None, installed: list[str] = (), limit: int = 4) -> list[dict[str, Any]]:
+    """The best models that fit in this much RAM, best first. Unknown RAM: assume 8 GB."""
+    ram = round(ram_gb) if ram_gb else 8
+    fits = [m for m in MODEL_PICKS if m[2] <= ram][:limit]
+    have = set(installed) | {i.removesuffix(":latest") for i in installed}
+    return [{"name": tag, "size_gb": size, "ram_gb": need, "note": note, "installed": tag in have,
+             "best": i == 0} for i, (tag, size, need, note) in enumerate(fits)]
+
+
 # ---- native folder dialog ----
 def _pick_command(platform: str, which: Callable[[str], str | None]) -> list[str] | None:
     if platform == "darwin":
@@ -147,4 +203,4 @@ def pick_folder(run: Callable[..., Any] = subprocess.run, platform: str = sys.pl
     return path.rstrip("/") or "/"
 
 
-__all__ = ["KEY_VARS", "Settings", "config_dir", "pick_folder"]
+__all__ = ["KEY_VARS", "MODEL_PICKS", "Settings", "config_dir", "pick_folder", "recommend_models", "total_ram_gb"]

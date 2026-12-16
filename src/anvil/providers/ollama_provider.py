@@ -83,13 +83,46 @@ class OllamaClient:
         with self._open("GET", "/api/tags", None, timeout) as resp:
             return [m["name"] for m in json.loads(resp.read()).get("models", [])]
 
-    def pull(self, name: str, timeout: float = 3600) -> dict[str, Any]:
-        """Download a model (`ollama pull`). Blocks until Ollama reports success or an error."""
-        with self._open("POST", "/api/pull", {"model": name, "stream": False}, timeout) as resp:
-            data = json.loads(resp.read() or b"{}")
-        if data.get("error"):
-            raise OllamaHTTPError(500, data["error"])
-        return data
+    def pull(self, name: str, timeout: float = 3600) -> Iterator[dict[str, Any]]:
+        """Download a model (`ollama pull`), yielding Ollama's progress lines:
+        {"status": ..., "digest": ..., "total": bytes, "completed": bytes}, ending with {"status": "success"}."""
+        with self._open("POST", "/api/pull", {"model": name, "stream": True}, timeout) as resp:
+            for line in resp:
+                line = line.strip()
+                if not line:
+                    continue
+                chunk = json.loads(line)
+                if chunk.get("error"):
+                    raise OllamaHTTPError(500, chunk["error"])
+                yield chunk
+
+
+class PullProgress:
+    """Sums Ollama's per-layer progress lines into one figure for a model download."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.layers: dict[str, tuple[int, int]] = {}  # digest -> (completed, total)
+        self.status = "starting"
+        self.done = False
+        self.error: str | None = None
+
+    def update(self, chunk: dict[str, Any]) -> None:
+        self.status = chunk.get("status", self.status)
+        digest, total = chunk.get("digest"), chunk.get("total")
+        if digest and total:
+            self.layers[digest] = (int(chunk.get("completed") or 0), int(total))
+        if self.status == "success":
+            self.done = True
+
+    def to_dict(self) -> dict[str, Any]:
+        completed = sum(c for c, _ in self.layers.values())
+        total = sum(t for _, t in self.layers.values())
+        if self.done and total:
+            completed = total
+        return {"name": self.name, "status": self.status, "completed": completed, "total": total,
+                "percent": round(100 * completed / total, 1) if total else (100.0 if self.done else 0.0),
+                "done": self.done, "error": self.error}
 
 
 def list_models(client: Any = None) -> list[str]:

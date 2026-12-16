@@ -176,6 +176,21 @@
   .dlg .models button { border-radius: 10px; padding: 3px 10px; font: 12px var(--mono); }
   .dlg .msg-line { min-height: 18px; font-size: 12px; margin-top: 6px; }
   .dlg .msg-line.err { color: var(--red); } .dlg .msg-line.ok { color: var(--green); }
+  .dlg .rec-h { font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  .dlg .rec { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 4px; margin: 4px 0; }
+  .dlg .rec .tag { font: 12px var(--mono); color: #fff; cursor: pointer; }
+  .dlg .rec .tag:hover { text-decoration: underline; }
+  .dlg .rec .note { flex: 1; min-width: 0; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dlg .rec .best { font-size: 10px; background: #0e639c; color: #fff; border-radius: 8px; padding: 1px 6px; }
+  .dlg .rec button { padding: 3px 10px; font-size: 12px; }
+  .dlg .pull { padding: 6px 8px; border: 1px solid var(--border); border-radius: 4px; margin: 4px 0; font-size: 12px; }
+  .dlg .pull .ph { display: flex; gap: 8px; align-items: center; }
+  .dlg .pull .ph b { font: 12px var(--mono); color: #fff; font-weight: normal; }
+  .dlg .pull .ph span { flex: 1; color: var(--muted); }
+  .dlg .pull .ph button { padding: 0 6px; background: none; }
+  .dlg .pull .bar { height: 6px; background: #3a3d41; border-radius: 3px; margin-top: 5px; overflow: hidden; }
+  .dlg .pull .bar i { display: block; height: 100%; background: var(--accent); transition: width .4s; }
+  .dlg .pull.ok .bar i { background: var(--green); } .dlg .pull.err .bar i { background: var(--red); }
   .dlg .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
   .open-btn { margin: 4px 12px 8px; background: var(--accent); color: #fff; border: 0; border-radius: 2px; padding: 5px 0; }
   #plan { margin: 0 12px 6px; border: 1px solid var(--border); border-radius: 6px; background: #1f1f1f; display: none; flex: none; }
@@ -294,6 +309,8 @@
   <p>Free and offline. Install from <a href="https://ollama.com/download" target="_blank" rel="noopener" style="color:#4daafc">ollama.com</a>, then connect. Another computer on your network works too, e.g. <code>http://192.168.1.20:11434</code>.</p>
   <div class="row"><label>Server</label><input id="ol-host" spellcheck="false" placeholder="http://127.0.0.1:11434"><button id="ol-connect">Connect</button></div>
   <div class="models" id="ol-models"></div>
+  <div id="ol-recs"></div>
+  <div id="ol-pulls"></div>
   <div class="row"><label>Download</label><input id="ol-pull-name" spellcheck="false" placeholder="model name, e.g. qwen2.5-coder:7b"><button id="ol-pull">Pull</button></div>
   <div class="msg-line" id="set-msg"></div>
   <div class="foot"><button class="primary" id="set-close">Done</button></div>
@@ -977,20 +994,75 @@ function renderKeys(keys) {
     box.appendChild(row);
   }
 }
+function renderRecs(o) {
+  const box = $("ol-recs"); box.innerHTML = "";
+  if (!o.running || !(o.recommended || []).length) return;
+  box.innerHTML = `<div class="rec-h">Recommended for this computer${o.ram_gb ? ` (${o.ram_gb} GB memory)` : ""}. Click a name to put it in the box, or press Pull.</div>`;
+  for (const r of o.recommended) {
+    const row = document.createElement("div"); row.className = "rec";
+    row.innerHTML = `<span class="tag" title="Put this name in the Download box">${esc(r.name)}</span>${r.best ? '<span class="best">best fit</span>' : ""}
+      <span class="note" title="${esc(r.note)}">${r.size_gb} GB download · ${esc(r.note)}</span>
+      <button class="${r.installed ? "" : "primary"}">${r.installed ? "Use" : "Pull"}</button>`;
+    row.querySelector(".tag").onclick = () => { $("ol-pull-name").value = r.name; $("ol-pull-name").focus(); };
+    const btn = row.querySelector("button"), running = pulls.byName[r.name];
+    if (running && !running.done && !running.error) { btn.disabled = true; btn.textContent = running.total ? Math.floor(running.percent) + "%" : "…"; }
+    btn.onclick = () => r.installed ? useLocal(r.name) : pullModel(r.name);
+    box.appendChild(row);
+  }
+}
+async function useLocal(m) { $("model").value = "ollama:" + m; await $("model").onchange(); setMsg("Using ollama:" + m, "ok"); }
+const pulls = { byName: {}, timer: null, last: null };
+const gb = (b) => b < 1e9 ? Math.round(b / 1e6) + " MB" : (b / 1e9).toFixed(b < 1e10 ? 2 : 1) + " GB";
+const pullStep = (s) => /^pulling [0-9a-f]{6,}/.test(s) ? "downloading" : s.startsWith("verifying") ? "verifying" : s;
+function renderPulls(list) {
+  pulls.byName = Object.fromEntries(list.map((p) => [p.name, p]));
+  const box = $("ol-pulls"); box.innerHTML = "";
+  for (const p of list) {
+    const el = document.createElement("div");
+    el.className = "pull" + (p.error ? " err" : p.done ? " ok" : "");
+    const detail = p.error ? "failed: " + p.error
+      : p.done ? `downloaded${p.total ? " " + gb(p.total) : ""} · ready to use`
+      : p.total ? `${gb(p.completed)} of ${gb(p.total)} · ${p.percent.toFixed(1)}% · ${pullStep(p.status)}` : pullStep(p.status) + "…";
+    el.innerHTML = `<div class="ph"><b>${esc(p.name)}</b><span>${esc(detail)}</span>${p.done || p.error ? '<button title="Remove from this list">✕</button>' : ""}</div>
+      <div class="bar"><i style="width:${p.error ? 100 : p.percent}%"></i></div>`;
+    const x = el.querySelector("button");
+    if (x) x.onclick = async () => { await api("/api/ollama/forget", { method: "POST", body: JSON.stringify({ model: p.name }) }).catch(() => {}); pollPulls(); };
+    box.appendChild(el);
+  }
+}
+async function pollPulls() {
+  clearTimeout(pulls.timer);
+  let r;
+  try { r = await api("/api/ollama/pulls"); } catch (e) { return; }
+  const wasRunning = pulls.last && pulls.last.some((p) => !p.done && !p.error);
+  pulls.last = r.pulls;
+  renderPulls(r.pulls);
+  const running = r.pulls.some((p) => !p.done && !p.error);
+  if (r.models && (wasRunning && !running || !pulls.seenModels)) {  // a download finished: refresh the model lists
+    pulls.seenModels = true;
+    renderOllama({ host: $("ol-host").value, running: true, models: r.models, ram_gb: r.ram_gb, recommended: r.recommended });
+    const ok = r.pulls.filter((p) => p.done).map((p) => p.name);
+    if (ok.length) setMsg(ok.join(", ") + " downloaded. Click a model above to use it.", "ok");
+    loadInfo();
+  } else if (state.ollama) renderRecs(state.ollama);
+  if (running) pulls.timer = setTimeout(pollPulls, 800);
+}
 function renderOllama(o) {
+  state.ollama = o;
   $("ol-host").value = o.host || "";
+  renderRecs(o);
   const box = $("ol-models"); box.innerHTML = "";
   if (!o.running) { box.innerHTML = '<span style="color:var(--muted);font-size:12px">Ollama is not running at this address.</span>'; return; }
   if (!o.models.length) { box.innerHTML = '<span style="color:var(--muted);font-size:12px">Connected. No models yet: download one below.</span>'; return; }
   for (const m of o.models) {
     const b = document.createElement("button"); b.textContent = m; b.title = "Use " + m;
-    b.onclick = async () => { $("model").value = "ollama:" + m; await $("model").onchange(); setMsg("Using ollama:" + m, "ok"); };
+    b.onclick = () => useLocal(m);
     box.appendChild(b);
   }
 }
 async function showSettings() {
   $("settings-bg").style.display = "flex"; setMsg("Loading…");
-  try { const s = await api("/api/settings"); renderKeys(s.keys); renderOllama(s.ollama); setMsg(""); }
+  try { const s = await api("/api/settings"); renderKeys(s.keys); renderOllama(s.ollama); setMsg(""); pullsWatch(); }
   catch (e) { setMsg(e.message, "err"); }
 }
 const hideSettings = () => { $("settings-bg").style.display = "none"; };
@@ -1003,15 +1075,17 @@ $("ol-connect").onclick = async () => {
   catch (e) { renderOllama({ host: $("ol-host").value, running: false, models: [] }); setMsg(e.message, "err"); }
 };
 $("ol-host").onkeydown = (e) => { if (e.key === "Enter") $("ol-connect").onclick(); };
-$("ol-pull").onclick = async () => {
-  const name = $("ol-pull-name").value.trim();
-  if (!name) return setMsg("Type a model name from ollama.com/library.", "err");
-  $("ol-pull").disabled = true; setMsg("Downloading " + name + "… (large models take a few minutes)");
-  try { const r = await api("/api/ollama/pull", { method: "POST", body: JSON.stringify({ model: name }) });
-    renderOllama({ host: $("ol-host").value, running: true, models: r.models }); setMsg(name + " is ready.", "ok"); loadInfo(); }
-  catch (e) { setMsg(e.message, "err"); }
-  $("ol-pull").disabled = false;
-};
+async function pullModel(name) {
+  if (!name) return setMsg("Type a model name from ollama.com/library, or pick one above.", "err");
+  $("ol-pull-name").value = "";
+  try { await api("/api/ollama/pull", { method: "POST", body: JSON.stringify({ model: name }) });
+    setMsg("Downloading " + name + ". You can close Settings; it keeps going.", "ok"); }
+  catch (e) { return setMsg(e.message, "err"); }
+  pullsWatch();
+}
+function pullsWatch() { pulls.seenModels = true; pollPulls(); }
+$("ol-pull").onclick = () => pullModel($("ol-pull-name").value.trim());
+$("ol-pull-name").onkeydown = (e) => { if (e.key === "Enter") $("ol-pull").onclick(); };
 
 /* ---------- connecting the website to Anvil on this computer ---------- */
 function showConnect(problem, canRetry = false) {

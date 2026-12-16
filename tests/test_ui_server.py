@@ -563,12 +563,33 @@ def test_ollama_settings(ui, monkeypatch):
             return ["qwen2.5-coder:7b"]
 
         def pull(self, name):
-            return {"status": "success"}
+            if name == "broken":
+                raise RuntimeError("pull model manifest: file does not exist")
+            yield {"status": "pulling x", "digest": "x", "total": 100, "completed": 30}
+            yield {"status": "success"}
 
     monkeypatch.setattr(server, "OllamaClient", FakeClient)
     code, body = req(base, "/api/ollama", state, "POST", {"host": "localhost:11500"})
-    assert code == 200 and json.loads(body) == {"host": "http://localhost:11500", "models": ["qwen2.5-coder:7b"], "running": True}
-    assert req(base, "/api/ollama/pull", state, "POST", {"model": "llama3.2"})[0] == 200
+    state._ram = 16.0
+    code, body = req(base, "/api/ollama", state, "POST", {"host": "localhost:11500"})
+    data = json.loads(body)
+    assert code == 200 and data["host"] == "http://localhost:11500" and data["models"] == ["qwen2.5-coder:7b"]
+    assert data["ram_gb"] == 16 and data["recommended"][0]["name"] == "qwen3:14b"
+    assert [r["installed"] for r in data["recommended"] if r["name"] == "qwen2.5-coder:7b"] == [True]
+    code, body = req(base, "/api/ollama/pull", state, "POST", {"model": "llama3.2"})
+    assert code == 200 and json.loads(body)["name"] == "llama3.2"
+    req(base, "/api/ollama/pull", state, "POST", {"model": "broken"})
+    for _ in range(50):
+        pulls = {p["name"]: p for p in json.loads(req(base, "/api/ollama/pulls", state)[1])["pulls"]}
+        if pulls["llama3.2"]["done"] and pulls["broken"]["error"]:
+            break
+        time.sleep(0.05)
+    assert pulls["llama3.2"]["percent"] == 100.0 and pulls["llama3.2"]["total"] == 100
+    assert "does not exist" in pulls["broken"]["error"]
+    status = json.loads(req(base, "/api/ollama/pulls", state)[1])
+    assert "recommended" in status and "models" in status
+    req(base, "/api/ollama/forget", state, "POST", {"model": "broken"})
+    assert [p["name"] for p in json.loads(req(base, "/api/ollama/pulls", state)[1])["pulls"]] == ["llama3.2"]
     assert req(base, "/api/ollama/pull", state, "POST", {"model": ""})[0] == 400
 
 
