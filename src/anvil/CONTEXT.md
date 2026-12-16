@@ -29,7 +29,8 @@ One job: the code. Each module has one responsibility and one test file.
 | `env.py` | load API keys from `.env` files | `tests/test_env.py` |
 | `settings.py` | keys, Ollama host and recent folders saved from the UI (0600 file); native folder dialog; RAM-sized model picks | `tests/test_settings.py` |
 | `ui/server.py` | local web UI API: files, terminal, streamed agent chat, approvals, live-edit Keep/Undo, Explorer file operations, settings, CORS for the hosted page | `tests/test_ui_server.py` |
-| `ui/static/index.html` | the VS Code-style page (Monaco editor from CDN, textarea fallback) | browser check |
+| `ui/pty_term.py` | real terminals for the UI: login shell on a PTY, buffered output by offset, input, resize, hang-up | `tests/test_ui_pty.py` |
+| `ui/static/index.html` | the VS Code-style page (Monaco editor and xterm.js terminal from CDN, with fallbacks) | browser check |
 
 ## Check
 `.venv/bin/python -m pytest -q` from the repo root passes.

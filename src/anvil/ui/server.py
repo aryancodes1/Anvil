@@ -12,7 +12,14 @@ API
   GET  /api/browse?path=      sub-folders, for Open Folder
   POST /api/open              {path}  switch the workspace folder
   PUT  /api/file              {path, content}  save from the editor
-  POST /api/run               {command}  terminal panel (runs via the bash tool)
+  POST /api/run               {command}  one-shot command (fallback terminal where there is no PTY)
+  POST /api/term/open         {cols, rows}  start a login shell on a real PTY -> {id}
+  GET  /api/term/stream?id=&from=  its output from byte offset `from`, streamed as Server-Sent Events
+                              ({o: next offset, d: base64 bytes} ... then {exit: code})
+  POST /api/term/input        {id, data}  keystrokes (Ctrl+C is "\x03")
+  POST /api/term/resize       {id, cols, rows}
+  POST /api/term/close        {id}  hang up: the shell and what it runs get SIGHUP
+  GET  /api/term/list         open terminals
   POST /api/chat              {text}  agent turn, streamed as Server-Sent Events
   POST /api/approve           {id, answer}  answer a permission request
   POST /api/model             {spec}  switch provider/model
@@ -37,6 +44,7 @@ origin: only origins in `allowed_origins` get CORS headers, and the token is sti
 """
 from __future__ import annotations
 
+import base64
 import errno
 import json
 import os
@@ -65,7 +73,9 @@ from ..providers.ollama_provider import OllamaClient, PullProgress, ollama_host
 from ..settings import KEY_VARS, Settings, config_dir, pick_folder, recommend_models, total_ram_gb
 from ..session import Session
 from ..tools import ToolContext, ToolError, default_registry
+from ..tools.bash import WRITES_FILES
 from ..tools.files import read_text, write_text
+from . import pty_term
 from ..verify import all_passed, configured_checks, is_test_path, run_checks
 
 STATIC = Path(__file__).parent / "static"
@@ -110,6 +120,7 @@ class UIState:
         self.events: queue.Queue | None = None  # the open chat stream, if any
         self.pending: dict[str, dict[str, Any]] = {}  # permission id -> {"event", "answer"}
         self.busy = threading.Lock()
+        self.terminals = pty_term.Terminals()
         self.provider = self._provider(model)
         self._set_root(Path(root))
 
@@ -133,6 +144,7 @@ class UIState:
             raise ToolError(f"not a folder: {path}")
         with self.idle("opening another folder"):
             self._set_root(target)
+            self.terminals.close_all()  # their shells sit in the old folder
         self.settings.add_recent(str(target))
 
     def pick(self) -> dict[str, Any]:
@@ -575,6 +587,14 @@ class UIState:
             return {"output": str(e), "error": True, "cwd": str(self.term_ctx.cwd)}
         return {"output": res.content, "error": res.is_error, "cwd": str(self.term_ctx.cwd)}
 
+    def open_terminal(self, cols: Any = 80, rows: Any = 24) -> dict[str, Any]:
+        term = self.terminals.open(self.root, cols, rows, on_line=self._terminal_line)
+        return term.info()
+
+    def _terminal_line(self, line: str) -> None:
+        if WRITES_FILES.search(line):
+            self.ctx.file_state.changes += 1  # may have changed files: verification is due again
+
     def verify_now(self) -> dict[str, Any]:
         """The Verify button: run the project's checks outside any agent turn."""
         checks = self.ctx.checks()
@@ -595,7 +615,8 @@ class UIState:
                 "root": str(self.root), "name": self.root.name, "model": self.provider.label,
                 "mode": self.permissions.mode, "modes": list(MODES), "providers": list(PROVIDERS), "local_models": list_models(),
                 "cost": self.cost.report(), "usage": self.cost.to_dict(), "busy": self.busy.locked(), "branch": self.branch(),
-                "keys": {p: k["set"] for p, k in self.settings.key_status().items()}}
+                "keys": {p: k["set"] for p, k in self.settings.key_status().items()},
+                "pty": pty_term.available()}
 
     def branch(self) -> str | None:
         """The workspace's current git branch, or None outside a repository."""
@@ -735,6 +756,12 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._json(200, state.settings_info())
                 if url.path == "/api/ollama/pulls":
                     return self._json(200, state.pull_status())
+                if url.path == "/api/term/list":
+                    return self._json(200, {"terminals": state.terminals.list()})
+                if url.path == "/api/term/stream":
+                    return self._stream_term(q.get("id", ""), q.get("from", "0"))
+            except KeyError as e:
+                return self._json(404, {"error": str(e).strip("'")})
             except ToolError as e:
                 return self._json(400, {"error": str(e)})
             self._json(404, {"error": "not found"})
@@ -765,6 +792,17 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._stream_chat(data.get("text", ""))
                 if path == "/api/run":
                     return self._json(200, state.run(data.get("command", "")))
+                if path == "/api/term/open":
+                    return self._json(200, state.open_terminal(data.get("cols"), data.get("rows")))
+                if path == "/api/term/input":
+                    state.terminals.get(str(data.get("id", ""))).write(str(data.get("data", "")))
+                    return self._json(200, {"ok": True})
+                if path == "/api/term/resize":
+                    state.terminals.resize(str(data.get("id", "")), data.get("cols"), data.get("rows"))
+                    return self._json(200, {"ok": True})
+                if path == "/api/term/close":
+                    state.terminals.close(str(data.get("id", "")))
+                    return self._json(200, {"ok": True})
                 if path == "/api/approve":
                     return self._json(200, {"ok": state.approve(data.get("id", ""), data.get("answer", "no"))})
                 if path == "/api/model":
@@ -807,6 +845,8 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/clear":
                     state.clear()
                     return self._json(200, {"ok": True})
+            except KeyError as e:
+                return self._json(404, {"error": str(e).strip("'")})
             except (ToolError, ProviderError, OSError) as e:
                 return self._json(400, {"error": str(e)})
             self._json(404, {"error": "not found"})
@@ -822,6 +862,33 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
             if op == "duplicate":
                 return self._json(200, state.duplicate(data.get("path", "")))
             return self._json(400, {"error": "op must be create, rename, delete, duplicate or reveal"})
+
+        def _stream_term(self, tid: str, start: str) -> None:
+            term = state.terminals.get(tid)
+            try:
+                offset = max(int(start), 0)
+            except ValueError:
+                offset = 0
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while True:
+                data, end = term.read(offset, HEARTBEAT)
+                try:
+                    if data:
+                        offset = end
+                        msg = {"o": end, "d": base64.b64encode(data).decode()}
+                        self.wfile.write(f"data: {json.dumps(msg)}\n\n".encode())
+                    elif not term.alive:
+                        self.wfile.write(f"data: {json.dumps({'exit': term.exit_code})}\n\n".encode())
+                        self.wfile.flush()
+                        return
+                    else:
+                        self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    return  # the page went away; the shell keeps running for when it comes back
 
         def _stream_chat(self, text: str) -> None:
             if not text.strip():

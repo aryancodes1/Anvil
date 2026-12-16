@@ -27,6 +27,7 @@ def ui(tmp_path):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
     yield state, provider, base
+    state.terminals.close_all()
     server.shutdown()
     server.server_close()
 

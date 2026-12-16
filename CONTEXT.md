@@ -30,6 +30,7 @@ Each step's check is its test file; a step is done when `pytest tests/<file>` pa
 | 21 | Explorer file operations: new, rename, move (drag), delete to Trash, duplicate, copy path, reveal | `ui/server.py`, `ui/static/index.html` | `tests/test_ui_server.py` + browser check | done |
 | 22 | Hosted page on Vercel + local agent: Settings panel for API keys, Ollama server/models/pull, native folder dialog, recent folders, CORS allow-list, `anvil --ui --web` | `settings.py`, `ui/server.py`, `ui/static/index.html`, `vercel.json` | `tests/test_settings.py`, `tests/test_ui_server.py` + browser check | done (local + cross-origin check; Vercel deploy needs an account) |
 | 22b | Small local models: text tool calls for coder models, call rescue from text, short local prompt, next-step nudges; token usage panel and history | `providers/ollama_provider.py`, `agent.py`, `prompts.py`, `cost.py`, `ui/` | `tests/test_provider_ollama.py`, `tests/test_agent.py`, `tests/test_session_cost_prompts.py`, `tests/test_ui_server.py` + live runs | done |
+| 22c | Real terminal in the UI: PTY shells streamed to xterm.js, tabs, reconnect after reload, Ctrl+C, resize | `ui/pty_term.py`, `ui/server.py`, `ui/static/index.html` | `tests/test_ui_pty.py` + browser check (`npm run dev`, Ctrl+C, REPL, reload) | done |
 
 ## Next steps (not started)
 

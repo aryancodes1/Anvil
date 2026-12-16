@@ -84,6 +84,19 @@
   #term-input-row { display: flex; align-items: center; padding: 0 16px 8px; font: 12px var(--mono); flex: none; }
   #term-input-row .prompt { color: var(--green); white-space: nowrap; margin-right: 6px; }
   #term-input { flex: 1; background: transparent; border: 0; outline: none; color: #e7e7e7; font: inherit; }
+  #xterms { flex: 1; min-height: 0; position: relative; padding: 2px 0 0 12px; display: none; }
+  #xterms > div { position: absolute; inset: 2px 4px 4px 12px; display: none; }
+  #xterms > div.on { display: block; }
+  #panel.pty #term, #panel.pty #term-input-row { display: none; }
+  #panel.pty #xterms { display: block; }
+  #term-tabs { display: flex; gap: 2px; overflow-x: auto; min-width: 0; }
+  #term-tabs .tt { display: flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 3px; color: var(--muted);
+    text-transform: none; font-size: 12px; cursor: pointer; white-space: nowrap; }
+  #term-tabs .tt:hover { background: var(--hover); }
+  #term-tabs .tt.on { color: #e7e7e7; background: var(--select); }
+  #term-tabs .tt.dead { font-style: italic; }
+  #term-tabs .tt .x { opacity: 0; padding: 0 2px; } #term-tabs .tt:hover .x, #term-tabs .tt.on .x { opacity: .7; }
+  #panel:not(.pty) .pty-only { display: none; }
   #chat { background: var(--side); border-left: 1px solid var(--border); display: flex; flex-direction: column; min-width: 0; position: relative; }
   .resize-x { position: absolute; top: 0; bottom: 0; left: -3px; width: 6px; cursor: col-resize; z-index: 5; }
   .chat-controls { display: flex; gap: 6px; padding: 0 12px 8px; flex: none; }
@@ -268,8 +281,11 @@
     </div>
     <div id="panel">
       <div class="resize-y" id="resize-term"></div>
-      <div class="panel-tabs"><span class="on">Terminal</span><span class="spacer"></span>
+      <div class="panel-tabs"><span class="on">Terminal</span><span id="term-tabs" class="pty-only"></span><span class="spacer"></span>
+        <button id="term-new" class="pty-only" title="New terminal (Ctrl+Shift+`)">+</button>
+        <button id="term-kill" class="pty-only" title="Kill terminal">🗑</button>
         <button id="term-clear" title="Clear">⌫</button></div>
+      <div id="xterms"></div>
       <div id="term"></div>
       <div id="term-input-row"><span class="prompt" id="term-prompt">$</span><input id="term-input" autocomplete="off" spellcheck="false" placeholder="type a command and press Enter"></div>
     </div>
@@ -800,7 +816,140 @@ async function loadReviews() {
   renderTabs(); showReview(); if (Object.keys(state.reviews).length) renderReviewCard();
 }
 
-/* ---------- terminal ---------- */
+/* ---------- terminal: real shells on a PTY (xterm.js); the line-at-a-time panel below is the fallback ---------- */
+const XTERM = "https://cdn.jsdelivr.net/npm/@xterm/";
+const T = { list: [], active: null, n: 0, treeTimer: null };
+function loadScript(src) {
+  return new Promise((ok) => { const s = document.createElement("script"); s.src = src; s.onload = () => ok(true); s.onerror = () => ok(false); document.head.appendChild(s); });
+}
+async function loadXterm() {
+  if (window.Terminal) return true;
+  const css = document.createElement("link"); css.rel = "stylesheet"; css.href = XTERM + "xterm@5.5.0/css/xterm.css"; document.head.appendChild(css);
+  const amd = window.define; window.define = undefined;  // Monaco's AMD loader would swallow the UMD globals
+  try {
+    if (!(await loadScript(XTERM + "xterm@5.5.0/lib/xterm.js"))) return false;
+    await Promise.all([loadScript(XTERM + "addon-fit@0.10.0/lib/addon-fit.js"), loadScript(XTERM + "addon-web-links@0.11.0/lib/addon-web-links.js")]);
+  } finally { window.define = amd; }
+  return !!window.Terminal;
+}
+async function termInit(ptyOk) {
+  if (!ptyOk || !(await loadXterm())) return;  // keep the line-at-a-time panel
+  $("panel").classList.add("pty");
+  new ResizeObserver(() => termFit(T.active)).observe($("xterms"));
+  let open = [];
+  try { open = (await api("/api/term/list")).terminals.filter((t) => t.alive); } catch (e) {}
+  for (const info of open) termAdd(info);  // a reloaded page picks its shells back up, scrollback included
+  if (!T.list.length) await termNew(); else termShow(T.list[T.list.length - 1]);
+}
+async function termNew() {
+  const cols = T.active ? T.active.xterm.cols : 100, rows = T.active ? T.active.xterm.rows : 14;
+  let info;
+  try { info = await api("/api/term/open", { method: "POST", body: JSON.stringify({ cols, rows }) }); }
+  catch (e) { if (T.active) T.active.xterm.write(`\r\n\x1b[31m${e.message}\x1b[0m\r\n`); else termWrite(`<span class="err">${esc(e.message)}</span>\n`); return; }
+  termShow(termAdd(info));
+}
+function termAdd(info) {
+  const el = document.createElement("div"); $("xterms").appendChild(el);
+  const xterm = new window.Terminal({ fontFamily: 'Menlo, Monaco, "SF Mono", Consolas, monospace', fontSize: 12, lineHeight: 1.2,
+    cursorBlink: true, scrollback: 10000, allowProposedApi: true, macOptionIsMeta: false,
+    theme: { background: "#1e1e1e", foreground: "#cccccc", cursor: "#aeafad", selectionBackground: "#264f78",
+             black: "#000000", red: "#cd3131", green: "#0dbc79", yellow: "#e5e510", blue: "#2472c8", magenta: "#bc3fbc", cyan: "#11a8cd", white: "#e5e5e5",
+             brightBlack: "#666666", brightRed: "#f14c4c", brightGreen: "#23d18b", brightYellow: "#f5f543", brightBlue: "#3b8eea",
+             brightMagenta: "#d670d6", brightCyan: "#29b8db", brightWhite: "#e5e5e5" } });
+  const t = { id: info.id, name: info.name + " " + (++T.n), title: "", xterm, el, offset: 0, pending: "", sending: false, ctrl: null, dead: false, fit: null };
+  if (window.FitAddon) { t.fit = new window.FitAddon.FitAddon(); xterm.loadAddon(t.fit); }
+  if (window.WebLinksAddon) xterm.loadAddon(new window.WebLinksAddon.WebLinksAddon((ev, uri) => window.open(uri, "_blank", "noopener")));
+  xterm.open(el);
+  xterm.onData((d) => {
+    if (t.dead) { termKill(t).then(termNew); return; }  // like VS Code: a key in a finished terminal starts a new one
+    termSend(t, d);
+    if (d.includes("\r")) { clearTimeout(T.treeTimer); T.treeTimer = setTimeout(renderTree, 1500); }
+  });
+  let rz = null;
+  xterm.onResize(({ cols, rows }) => { clearTimeout(rz); rz = setTimeout(() => !t.dead && api("/api/term/resize", { method: "POST", body: JSON.stringify({ id: t.id, cols, rows }) }).catch(() => {}), 80); });
+  xterm.onTitleChange((title) => { t.title = title; termTabs(); });
+  T.list.push(t);
+  return t;
+}
+function termSend(t, data) { t.pending += data; if (!t.sending) termFlush(t); }
+async function termFlush(t) {  // one request at a time, so keystrokes arrive in order
+  t.sending = true;
+  while (t.pending) {
+    const data = t.pending; t.pending = "";
+    try { await api("/api/term/input", { method: "POST", body: JSON.stringify({ id: t.id, data }) }); }
+    catch (e) { t.xterm.write(`\r\n\x1b[31m${e.message}\x1b[0m\r\n`); break; }
+  }
+  t.sending = false;
+}
+function termFit(t) { if (t && t.fit && t.el.offsetHeight > 0 && t.el.offsetWidth > 0) { try { t.fit.fit(); } catch (e) {} } }
+function termShow(t) {
+  if (T.active && T.active !== t && T.active.ctrl) { T.active.ctrl.abort(); T.active.ctrl = null; }  // only the shown one streams
+  T.active = t;
+  for (const x of T.list) x.el.classList.toggle("on", x === t);
+  termTabs();
+  if (!t) return;
+  termFit(t);
+  if (!t.dead && !t.ctrl) termStream(t);
+  t.xterm.focus();
+}
+function termTabs() {
+  const box = $("term-tabs"); box.innerHTML = "";
+  for (const t of T.list) {
+    const tab = document.createElement("span");
+    tab.className = "tt" + (t === T.active ? " on" : "") + (t.dead ? " dead" : "");
+    tab.title = t.title || t.name;
+    tab.innerHTML = `<span>${esc(t.name)}</span><span class="x" title="Kill">×</span>`;
+    tab.onclick = (e) => { if (e.target.classList.contains("x")) termKill(t); else termShow(t); };
+    box.appendChild(tab);
+  }
+}
+async function termStream(t) {
+  const ctrl = new AbortController(); t.ctrl = ctrl;
+  while (!ctrl.signal.aborted) {
+    try {
+      const res = await fetch(`${BASE}/api/term/stream?id=${t.id}&from=${t.offset}`, { ...FETCH_EXTRA, headers: { "X-Anvil-Token": TOKEN }, signal: ctrl.signal });
+      if (res.status === 404) { termEnded(t, null); return; }
+      if (!res.ok) throw new Error(res.statusText);
+      const reader = res.body.getReader(), dec = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf("\n\n")) >= 0) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          if (!chunk.startsWith("data: ")) continue;
+          const ev = JSON.parse(chunk.slice(6));
+          if (ev.d) { t.xterm.write(Uint8Array.from(atob(ev.d), (c) => c.charCodeAt(0))); t.offset = ev.o; }
+          if ("exit" in ev) { termEnded(t, ev.exit); return; }
+        }
+      }
+    } catch (e) { if (ctrl.signal.aborted) return; }
+    await new Promise((r) => setTimeout(r, 1000));  // Anvil restarting or the network blinked: pick up where we were
+  }
+}
+function termEnded(t, code) {
+  t.dead = true; if (t.ctrl) t.ctrl = null;
+  t.xterm.write(`\r\n\x1b[90m[${code == null ? "terminal closed" : "process exited with code " + code}. Press any key to start a new one]\x1b[0m\r\n`);
+  termTabs();
+}
+async function termKill(t) {
+  if (t.ctrl) { t.ctrl.abort(); t.ctrl = null; }
+  if (!t.dead) await api("/api/term/close", { method: "POST", body: JSON.stringify({ id: t.id }) }).catch(() => {});
+  t.dead = true; t.xterm.dispose(); t.el.remove();
+  const i = T.list.indexOf(t); T.list.splice(i, 1);
+  if (T.active === t) { T.active = null; termShow(T.list[Math.min(i, T.list.length - 1)] || null); }
+  else termTabs();
+  if (!T.list.length) termTabs();
+}
+async function termReset() {  // another folder: Anvil hung up the old shells
+  if (!$("panel").classList.contains("pty")) return;
+  for (const t of [...T.list]) { t.dead = true; await termKill(t); }
+  T.n = 0; await termNew();
+}
+
+/* ---------- terminal: fallback, one command at a time ---------- */
 function termWrite(html) { const term = $("term"); term.insertAdjacentHTML("beforeend", html); term.scrollTop = term.scrollHeight; }
 function setCwd(cwd) { const short = cwd.split("/").slice(-2).join("/"); $("term-prompt").textContent = short + " $"; }
 async function runCommand(cmd) {
@@ -974,7 +1123,7 @@ async function openFolder(path) {
   state.reviews = {}; renderReviewCard();
   state.tabs = []; state.open = new Set([""]); activate(null);
   $("messages").innerHTML = ""; renderPlan([]); $("term").innerHTML = ""; $("term-prompt").textContent = "$";
-  await loadInfo(); renderTree();
+  await loadInfo(); renderTree(); termReset();
   addMsg("notice", "Opened " + path + ". New conversation started.");
 }
 $("open-folder").onclick = showPicker;
@@ -1233,7 +1382,9 @@ $("term-input").onkeydown = (e) => {
   else if (e.key === "ArrowUp" && state.termIdx > 0) { inp.value = state.termHistory[--state.termIdx]; e.preventDefault(); }
   else if (e.key === "ArrowDown") { state.termIdx = Math.min(state.termIdx + 1, state.termHistory.length); inp.value = state.termHistory[state.termIdx] || ""; }
 };
-$("term-clear").onclick = () => { $("term").innerHTML = ""; };
+$("term-clear").onclick = () => { if (T.active) { T.active.xterm.clear(); T.active.xterm.focus(); } else $("term").innerHTML = ""; };
+$("term-new").onclick = termNew;
+$("term-kill").onclick = () => T.active && termKill(T.active);
 $("refresh").onclick = renderTree;
 $("collapse").onclick = () => { state.open = new Set([""]); renderTree(); };
 $("focus-chat").onclick = () => $("prompt").focus();
@@ -1242,10 +1393,13 @@ $("mode").onchange = async () => { await api("/api/mode", { method: "POST", body
 $("undo").onclick = async () => { let r; try { r = await api("/api/undo", { method: "POST" }); } catch (e) { addMsg("error", e.message); return; } addMsg("notice", r.restored ? "restored " + r.restored : "nothing to undo"); if (r.restored) { await refreshAfterAgentEdit(); state.reviews = {}; await loadReviews(); renderReviewCard(); } };
 $("new-chat").onclick = async () => { if (state.busy) return; await api("/api/clear", { method: "POST" }); $("messages").innerHTML = ""; renderPlan([]); addMsg("notice", "new conversation"); };
 document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey && e.shiftKey && e.code === "Backquote" && T.list.length) { e.preventDefault(); termNew(); return; }
+  if (e.target.closest && e.target.closest("#xterms") && !e.metaKey) return;  // Ctrl+S, Ctrl+O, Ctrl+J... belong to the shell
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveActive(); }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") { e.preventDefault(); showPicker(); }
   if (e.key === "Escape") { hidePicker(); hideSettings(); hideUsage(); }
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") { e.preventDefault(); const p = $("panel"); const hidden = p.style.display === "none"; p.style.display = hidden ? "flex" : "none"; $("center").style.setProperty("--term-h", hidden ? "220px" : "0px"); }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") { e.preventDefault(); const p = $("panel"); const hidden = p.style.display === "none"; p.style.display = hidden ? "flex" : "none"; $("center").style.setProperty("--term-h", hidden ? "220px" : "0px");
+    if (hidden && T.active) setTimeout(() => { termFit(T.active); T.active.xterm.focus(); }, 0); }
 });
 window.addEventListener("beforeunload", (e) => { if (state.tabs.some((t) => t.dirty)) { e.preventDefault(); e.returnValue = ""; } });
 
@@ -1269,6 +1423,7 @@ async function boot() {
   activate(null);
   loadReviews();
   if (startBusy) waitForEarlierTurn();
+  termInit(info && info.pty);
 }
 boot();
 </script>

@@ -228,8 +228,11 @@ and the server checks the Host header to block DNS-rebinding attacks.
   - No operation can leave the open folder.
 - **Editor.** Monaco, the editor inside VS Code, with tabs and ⌘S to save. A plain text area
   takes over if Monaco can't load from its CDN.
-- **Terminal.** Runs commands in the project folder. The cwd persists between commands, and the
-  deny list applies. Toggle it with ⌘J.
+- **Terminal.** A real terminal (xterm.js on a pseudo-terminal), like VS Code's: your login
+  shell in the project folder, with colors, live output, interactive programs and Ctrl+C, so
+  `npm run dev`, watchers and REPLs work. Open more with + (Ctrl+Shift+\`); shells keep running
+  across page reloads and close when you open another folder or stop Anvil. Toggle it with ⌘J.
+  On Windows, or if xterm.js can't load from its CDN, it falls back to one command at a time.
 - **Agent chat.**
   - The model box and permission mode sit at the top.
   - A **Plan** card shows the agent's checklist as it works.

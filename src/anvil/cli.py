@@ -363,6 +363,7 @@ def run_ui(args: argparse.Namespace) -> int:
         pass
     finally:
         clear_running(port)
+        state.terminals.close_all()  # hang up the UI's shells and what they run (dev servers)
         server.server_close()
     return 0
 
