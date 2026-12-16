@@ -66,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--compact-at", type=int, help="compact history above this many prompt tokens (default 120000)")
     ap.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], help="Claude effort level")
     ap.add_argument("--ui", action="store_true", help="open the VS Code-style web UI instead of the terminal REPL")
-    ap.add_argument("--port", type=int, default=7878, help="UI port (default 7878)")
+    ap.add_argument("--port", type=int, help="UI port (default 7878, or the next free one)")
     ap.add_argument("--no-browser", action="store_true", help="with --ui, do not open a browser")
     ap.add_argument("--web", action="store_true",
                     help="with --ui, open the hosted page (Vercel) connected to this machine instead of the local page")
@@ -314,29 +314,55 @@ class App:
 
 
 def run_ui(args: argparse.Namespace) -> int:
-    from .ui.server import WEB_URL, UIState, serve
+    from .ui.server import WEB_URL, UIState, clear_running, find_running, open_in_running, record_running, serve
 
     root = Path(args.cwd).resolve()
+
+    def link(port: int, token: str) -> str:
+        # with --web the token rides in the #fragment, which browsers never send to the hosted site
+        return f"{WEB_URL}/#port={port}&token={token}" if args.web else f"http://127.0.0.1:{port}/"
+
+    def show(url: str) -> None:
+        if not args.no_browser:
+            import webbrowser
+            webbrowser.open(url)
+
+    running = None if args.port else find_running()
+    if running:  # Anvil is already open: show that one, on this folder, instead of failing on the port
+        err = open_in_running(running, root)
+        url = link(running["port"], running["token"])
+        print(f"Anvil is already running (port {running['port']}); opening it.\n  {url}", flush=True)
+        if err:
+            print(f"  it kept its folder: {err}", flush=True)
+        show(url)
+        return 0
     load_env(root)
     cfg = load_config(root)
     apply_env_config(cfg)
     state = UIState(root, model=args.model or cfg.get("model"), mode=args.mode or cfg.get("mode", "ask"),
                     compact_at=args.compact_at or cfg.get("compact_at", 120_000),
                     verify_rounds=cfg.get("verify_rounds", 3))
-    server = serve(state, port=args.port)
+    wanted = args.port or 7878
+    server = serve(state, port=wanted, tries=1 if args.port else 20)
     port = server.server_address[1]
-    url = f"http://127.0.0.1:{port}/"
-    if args.web:  # the token rides in the #fragment, which browsers never send to the hosted site
-        url = f"{WEB_URL}/#port={port}&token={state.token}"
+    url = link(port, state.token)
+    if port != wanted:
+        print(f"Port {wanted} is in use (another program or an older Anvil), so using {port}.", flush=True)
     print(f"Anvil UI for {root}\n  {url}\n  model {state.provider.label}, mode {state.permissions.mode}. Ctrl-C to stop.", flush=True)
-    if not args.no_browser:
-        import webbrowser
-        webbrowser.open(url)
+    record_running(port, state.token)
+    show(url)
+
+    def _terminate(*_: Any) -> None:
+        raise KeyboardInterrupt  # `kill` cleans up like Ctrl-C
+
+    import signal
+    signal.signal(signal.SIGTERM, _terminate)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        clear_running(port)
         server.server_close()
     return 0
 

@@ -33,6 +33,7 @@ origin: only origins in `allowed_origins` get CORS headers, and the token is sti
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import queue
@@ -792,10 +793,74 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def serve(state: UIState, host: str = "127.0.0.1", port: int = 7878) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer((host, port), make_handler(state))
-    server.daemon_threads = True
-    return server
+def serve(state: UIState, host: str = "127.0.0.1", port: int = 7878, tries: int = 1) -> ThreadingHTTPServer:
+    """Listen on `port`; when it is taken, try the next `tries - 1` ports, then any free one."""
+    candidates = [port + i for i in range(max(tries, 1))] + ([0] if tries > 1 else [])
+    for i, p in enumerate(candidates):
+        try:
+            server = ThreadingHTTPServer((host, p), make_handler(state))
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE or i == len(candidates) - 1:
+                raise
+            continue
+        server.daemon_threads = True
+        return server
+    raise OSError(errno.EADDRINUSE, "no free port")
 
 
-__all__ = ["UIState", "serve", "make_handler"]
+# ---- one running UI per user: a second `anvil --ui` reuses it instead of failing on the port ----
+def running_file() -> Path:
+    from ..settings import config_dir
+    return config_dir() / "running.json"
+
+
+def record_running(port: int, token: str) -> None:
+    path = running_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # holds the token: owner only
+    with os.fdopen(fd, "w") as f:
+        json.dump({"port": port, "token": token, "pid": os.getpid()}, f)
+
+
+def clear_running(port: int) -> None:
+    try:
+        if json.loads(running_file().read_text()).get("port") == port:
+            running_file().unlink()
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def find_running(timeout: float = 2) -> dict[str, Any] | None:
+    """The UI this user already has running, if it still answers with its token."""
+    import urllib.request
+    try:
+        info = json.loads(running_file().read_text())
+        port, token = int(info["port"]), str(info["token"])
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/info", headers={"X-Anvil-Token": token})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (localhost)
+            json.loads(resp.read())
+        return {"port": port, "token": token, "pid": info.get("pid")}
+    except Exception:
+        return None
+
+
+def open_in_running(running: dict[str, Any], folder: Path, timeout: float = 10) -> str | None:
+    """Ask the running UI to open `folder`. Returns an error message, or None when it worked."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(f"http://127.0.0.1:{running['port']}/api/open", method="POST",
+                                 data=json.dumps({"path": str(folder)}).encode(),
+                                 headers={"X-Anvil-Token": running["token"], "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):  # noqa: S310 (localhost)
+            return None
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read()).get("error", str(e))
+        except ValueError:
+            return str(e)
+    except OSError as e:
+        return str(e)
+
+
+__all__ = ["UIState", "serve", "make_handler", "find_running", "record_running", "clear_running", "open_in_running"]

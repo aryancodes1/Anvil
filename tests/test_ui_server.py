@@ -570,3 +570,35 @@ def test_ollama_settings(ui, monkeypatch):
     assert code == 200 and json.loads(body) == {"host": "http://localhost:11500", "models": ["qwen2.5-coder:7b"], "running": True}
     assert req(base, "/api/ollama/pull", state, "POST", {"model": "llama3.2"})[0] == 200
     assert req(base, "/api/ollama/pull", state, "POST", {"model": ""})[0] == 400
+
+
+def test_busy_port_moves_to_next(ui):
+    from anvil.ui.server import serve as serve_
+    state, _, base = ui
+    taken = int(base.rsplit(":", 1)[1])
+    with pytest.raises(OSError):
+        serve_(state, port=taken)
+    other = serve_(state, port=taken, tries=3)
+    try:
+        assert other.server_address[1] != taken
+    finally:
+        other.server_close()
+
+
+def test_running_ui_is_found_and_reused(ui, tmp_path):
+    from anvil.ui.server import clear_running, find_running, open_in_running, record_running, running_file
+    state, _, base = ui
+    port = int(base.rsplit(":", 1)[1])
+    assert find_running() is None
+    record_running(port, state.token)
+    assert oct(running_file().stat().st_mode & 0o777) == "0o600"
+    running = find_running()
+    assert running["port"] == port and running["token"] == state.token
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    assert open_in_running(running, other) is None and state.root == other.resolve()
+    assert "not a folder" in open_in_running(running, tmp_path / "missing")
+    record_running(port, "wrong-token")
+    assert find_running() is None  # an answer without our token is not ours
+    clear_running(port)
+    assert not running_file().exists()

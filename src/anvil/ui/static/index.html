@@ -310,6 +310,7 @@
   <h3>Already running?</h3>
   <div class="row"><input id="cn-link" spellcheck="false" placeholder="paste the link Anvil printed in the terminal"><button class="primary" id="cn-go">Connect</button></div>
   <div class="msg-line err" id="cn-msg"></div>
+  <div class="foot"><button class="primary" id="cn-retry" style="display:none">Try again</button></div>
 </div></div>
 
 <script>
@@ -1013,10 +1014,12 @@ $("ol-pull").onclick = async () => {
 };
 
 /* ---------- connecting the website to Anvil on this computer ---------- */
-function showConnect(problem) {
+function showConnect(problem, canRetry = false) {
   $("connect-bg").style.display = "flex";
   $("cn-msg").textContent = problem || "";
+  $("cn-retry").style.display = canRetry ? "" : "none";
 }
+$("cn-retry").onclick = () => { $("cn-msg").textContent = "Connecting…"; boot(); };  // a click lets the browser ask for local access
 $("cn-go").onclick = () => {
   const link = $("cn-link").value.trim();
   const h = new URLSearchParams(link.includes("#") ? link.split("#")[1] : "");
@@ -1109,13 +1112,14 @@ document.addEventListener("keydown", (e) => {
 });
 window.addEventListener("beforeunload", (e) => { if (state.tabs.some((t) => t.dirty)) { e.preventDefault(); e.returnValue = ""; } });
 
-(async () => {
+async function boot() {
   if (HOSTED && !TOKEN) return showConnect();
   let info;
   try { info = await api("/api/info"); }
   catch (e) {
-    if (HOSTED) return showConnect(`Can't reach Anvil at ${BASE} (${e.message}). Is it still running? Start it again with anvil --ui --web, and allow "local network access" if the browser asks.`);
+    if (HOSTED) return showConnect(`Can't reach Anvil at ${BASE} (${e.message}). If the browser asked about "local network access" or "apps on this device", allow it and press Try again. Otherwise check that anvil --ui --web is still running.`, true);
   }
+  $("connect-bg").style.display = "none";
   const startBusy = await loadInfo().then(() => state.startBusy).catch((e) => addMsg("error", e.message));
   renderTree();
   $("term-prompt").textContent = "$";
@@ -1128,7 +1132,8 @@ window.addEventListener("beforeunload", (e) => { if (state.tabs.some((t) => t.di
   activate(null);
   loadReviews();
   if (startBusy) waitForEarlierTurn();
-})();
+}
+boot();
 </script>
 </body>
 </html>

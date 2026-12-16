@@ -197,7 +197,9 @@ Commands inside a session:
 ## Using the editor (`anvil --ui`)
 
 `anvil --ui` serves a VS Code-style editor at `http://127.0.0.1:7878` and opens it in your
-browser. It listens on localhost only. Every API call needs a token that is new on each launch,
+browser. If Anvil is already running, it opens that one on the current folder instead of
+starting a second copy. If port 7878 is taken by something else, it uses the next free port
+(`--port N` picks one exactly). It listens on localhost only. Every API call needs a token that is new on each launch,
 and the server checks the Host header to block DNS-rebinding attacks.
 
 - **Explorer.** Browse the project, or use **Open Folder…** (⌘O) to switch to any folder:
