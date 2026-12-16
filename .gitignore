@@ -4,3 +4,4 @@ __pycache__/
 .anvil/
 .pytest_cache/
 .env
+.vercel
