@@ -17,6 +17,7 @@ PRICES: dict[str, tuple[float, float, float, float]] = {
     "claude-sonnet-5-5": (2.00, 10.00, 0.10, 2.50),
     "claude-haiku-5-5": (0.10, 0.50, 0.01, 0.125),
     "claude-fable-5-2": (8.00, 40.00, 0.20, 10.00),
+    "gemini-2.5-flash-lite": (0.10, 0.40, 0.025, 0.10),
 }
 
 

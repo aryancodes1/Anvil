@@ -302,6 +302,7 @@
         <option value="groq:openai/gpt-oss-20b"><option value="groq:openai/gpt-oss-120b">
         <option value="anthropic:claude-opus-5-5"><option value="anthropic:claude-sonnet-5-5"><option value="anthropic:claude-haiku-5-5">
         <option value="openai:gpt-6-astra">
+        <option value="gemini:gemini-2.5-flash-lite" label="cheapest"><option value="gemini:gemini-3.5-flash-lite"><option value="gemini:gemini-3.5-flash">
         <option value="ollama:qwen2.5-coder">
       </datalist>
       <select id="mode" title="Permission mode"></select>
@@ -1183,7 +1184,8 @@ $("usage-clear").onclick = async () => { if (confirm("Forget the saved token his
 
 /* ---------- settings: API keys and Ollama ---------- */
 const KEY_INFO = { anthropic: ["Anthropic", "sk-ant-…", "https://console.anthropic.com/settings/keys"],
-  openai: ["OpenAI", "sk-…", "https://platform.openai.com/api-keys"], groq: ["Groq", "gsk_…", "https://console.groq.com/keys"] };
+  openai: ["OpenAI", "sk-…", "https://platform.openai.com/api-keys"], groq: ["Groq", "gsk_…", "https://console.groq.com/keys"],
+  gemini: ["Gemini", "AIza…", "https://aistudio.google.com/apikey"] };
 const setMsg = (text, cls = "") => { $("set-msg").textContent = text; $("set-msg").className = "msg-line " + cls; };
 function renderKeys(keys) {
   const box = $("key-rows"); box.innerHTML = "";

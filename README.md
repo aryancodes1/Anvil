@@ -114,6 +114,7 @@ chmod 600 ~/.config/anvil/.env
 | Anthropic (Claude) | `ANTHROPIC_API_KEY` | console.anthropic.com, or run `ant auth login` and skip the key |
 | OpenAI | `OPENAI_API_KEY` | platform.openai.com |
 | Groq | `GROQ_API_KEY` | console.groq.com (free tier available) |
+| Google Gemini | `GEMINI_API_KEY` | aistudio.google.com/apikey (free tier available) |
 | Ollama (local) | none | install from ollama.com |
 
 ## Models and providers
@@ -126,10 +127,11 @@ default model.
 | Anthropic | `anthropic:claude-opus-5-5` | `claude-opus-5-5` | streaming, adaptive thinking, prompt caching, server-side fallbacks; `--effort low…max` |
 | OpenAI | `openai:gpt-6-astra` | `gpt-6-astra` | Chat Completions with streamed tool calls |
 | Groq | `groq:openai/gpt-oss-120b` | `openai/gpt-oss-120b` | fast and cheap; see the rate-limit notes below |
+| Gemini | `gemini:gemini-2.5-flash-lite` | `gemini-2.5-flash-lite` | Google's cheapest model, via its OpenAI-compatible API; `google:` works as an alias |
 | Ollama | `ollama:qwen2.5-coder:7b` | `qwen2.5-coder` | offline; no key; `local:` works as an alias |
 
 If you don't choose a model, Anvil uses the first provider that has a key, in this order:
-Anthropic, OpenAI, Groq. With no keys at all and Ollama running, it picks a local model, and
+Anthropic, OpenAI, Groq, Gemini. With no keys at all and Ollama running, it picks a local model, and
 prefers a "coder" model if one is installed.
 
 You can switch models mid-session with `/model` in the terminal, or with the model box in the

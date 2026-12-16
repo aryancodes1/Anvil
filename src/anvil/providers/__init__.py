@@ -7,15 +7,16 @@ from typing import Any, Callable, Mapping
 from .anthropic_provider import AnthropicProvider
 from .base import Provider, ProviderError, ToolSpec
 from .ollama_provider import OllamaProvider, list_models
-from .openai_provider import GroqProvider, OpenAIProvider
+from .openai_provider import GeminiProvider, GroqProvider, OpenAIProvider
 
 PROVIDERS: dict[str, type[Provider]] = {
     "anthropic": AnthropicProvider,
     "openai": OpenAIProvider,
     "groq": GroqProvider,
+    "gemini": GeminiProvider,
     "ollama": OllamaProvider,
 }
-ALIASES = {"claude": "anthropic", "gpt": "openai", "local": "ollama"}
+ALIASES = {"claude": "anthropic", "gpt": "openai", "local": "ollama", "google": "gemini"}
 
 
 def parse_spec(spec: str) -> tuple[str, str | None]:
@@ -28,7 +29,7 @@ def parse_spec(spec: str) -> tuple[str, str | None]:
 
 
 def detect_default(env: Mapping[str, str] | None = None, local_models: Callable[[], list[str]] | None = None) -> str:
-    """First provider with an API key (Anthropic, OpenAI, Groq); else a running Ollama; else Anthropic."""
+    """First provider with an API key (Anthropic, OpenAI, Groq, Gemini); else a running Ollama; else Anthropic."""
     env = os.environ if env is None else env
     for name, cls in PROVIDERS.items():
         if name != "ollama" and env.get(cls.env_key):

@@ -328,6 +328,14 @@ class OpenAIProvider(Provider):
         return Response(message=msg, usage=usage, stop_reason=stop)
 
 
+class GeminiProvider(OpenAIProvider):
+    """Google Gemini through its OpenAI-compatible endpoint. Default: the cheapest model, Flash-Lite."""
+    name = "gemini"
+    default_model = "gemini-2.5-flash-lite"
+    env_key = "GEMINI_API_KEY"
+    base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+
 class GroqProvider(OpenAIProvider):
     name = "groq"
     default_model = "openai/gpt-oss-120b"

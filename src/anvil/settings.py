@@ -13,7 +13,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, MutableMapping
 
-KEY_VARS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "groq": "GROQ_API_KEY"}
+KEY_VARS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "groq": "GROQ_API_KEY",
+            "gemini": "GEMINI_API_KEY"}
 MAX_RECENT = 8
 
 

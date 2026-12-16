@@ -72,5 +72,5 @@ def _fresh_provider_state():
 def _isolated_settings(tmp_path_factory, monkeypatch):
     """UI settings (keys, recent folders) go to a temp dir, and no real API key leaks into a test."""
     monkeypatch.setenv("ANVIL_CONFIG_DIR", str(tmp_path_factory.mktemp("anvil-config")))
-    for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY", "OLLAMA_HOST"):
+    for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY", "OLLAMA_HOST"):
         monkeypatch.delenv(var, raising=False)
