@@ -68,6 +68,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ui", action="store_true", help="open the VS Code-style web UI instead of the terminal REPL")
     ap.add_argument("--port", type=int, default=7878, help="UI port (default 7878)")
     ap.add_argument("--no-browser", action="store_true", help="with --ui, do not open a browser")
+    ap.add_argument("--web", action="store_true",
+                    help="with --ui, open the hosted page (Vercel) connected to this machine instead of the local page")
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("--version", action="version", version=f"anvil {__version__}")
     return ap
@@ -312,7 +314,7 @@ class App:
 
 
 def run_ui(args: argparse.Namespace) -> int:
-    from .ui.server import UIState, serve
+    from .ui.server import WEB_URL, UIState, serve
 
     root = Path(args.cwd).resolve()
     load_env(root)
@@ -322,7 +324,10 @@ def run_ui(args: argparse.Namespace) -> int:
                     compact_at=args.compact_at or cfg.get("compact_at", 120_000),
                     verify_rounds=cfg.get("verify_rounds", 3))
     server = serve(state, port=args.port)
-    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    port = server.server_address[1]
+    url = f"http://127.0.0.1:{port}/"
+    if args.web:  # the token rides in the #fragment, which browsers never send to the hosted site
+        url = f"{WEB_URL}/#port={port}&token={state.token}"
     print(f"Anvil UI for {root}\n  {url}\n  model {state.provider.label}, mode {state.permissions.mode}. Ctrl-C to stop.", flush=True)
     if not args.no_browser:
         import webbrowser

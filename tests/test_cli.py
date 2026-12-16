@@ -137,3 +137,10 @@ def test_undo_refuses_after_a_later_edit(tmp_path):
     (tmp_path / "f.txt").write_text("user work\n")
     app.command("/undo")
     assert (tmp_path / "f.txt").read_text() == "user work\n" and "changed after" in out.getvalue()
+
+
+def test_web_flag_parses():
+    from anvil.cli import build_parser
+    args = build_parser().parse_args(["--ui", "--web"])
+    assert args.ui and args.web
+    assert build_parser().parse_args([]).web is False

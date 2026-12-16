@@ -21,6 +21,15 @@ API
   POST /api/review {path, action: keep|undo} | /api/undo | /api/clear
   POST /api/stop              end the running agent turn (also answers open permission requests "no")
   GET  /api/reviews  pending agent edits with their original content
+  GET  /api/settings          which API keys are set (never the keys), Ollama host + models, recent folders
+  POST /api/keys              {provider, key}  save a key on this machine ("" removes it)
+  POST /api/ollama            {host}  set the Ollama server and list its models
+  POST /api/ollama/pull       {model}  download a model
+  POST /api/pick              show the system folder dialog, return the chosen path
+  GET  /api/hello             no token: lets the hosted page see that Anvil is running
+
+The page can also be served from the hosted site (Vercel). Then it calls this server from another
+origin: only origins in `allowed_origins` get CORS headers, and the token is still required.
 """
 from __future__ import annotations
 
@@ -47,6 +56,8 @@ from ..index.walker import SKIP_DIRS
 from ..permissions import MODES, Permissions
 from ..prompts import build_system_prompt
 from ..providers import PROVIDERS, ProviderError, list_models, make_provider
+from ..providers.ollama_provider import OllamaClient, ollama_host
+from ..settings import KEY_VARS, Settings, pick_folder
 from ..session import Session
 from ..tools import ToolContext, ToolError, default_registry
 from ..tools.files import read_text, write_text
@@ -56,6 +67,12 @@ STATIC = Path(__file__).parent / "static"
 MAX_EDITOR_BYTES = 5_000_000
 PERMISSION_TIMEOUT = 600
 HEARTBEAT = 5  # seconds between SSE keep-alive comments; a failed write means the page went away
+WEB_URL = os.environ.get("ANVIL_WEB_URL", "https://anvil-ui.vercel.app").rstrip("/")  # the hosted page
+
+
+def default_origins() -> set[str]:
+    extra = [o.strip().rstrip("/") for o in os.environ.get("ANVIL_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+    return {WEB_URL, *extra}
 
 
 def load_config(root: Path) -> dict[str, Any]:
@@ -69,8 +86,14 @@ class UIState:
 
     def __init__(self, root: Path, model: str | None = None, mode: str = "ask",
                  provider_factory: Callable[..., Any] = make_provider, compact_at: int = 120_000,
-                 verify_rounds: int = 3) -> None:
+                 verify_rounds: int = 3, settings: Settings | None = None,
+                 allowed_origins: set[str] | None = None,
+                 picker: Callable[[], str | None] = pick_folder) -> None:
         self.token = secrets.token_urlsafe(24)
+        self.settings = settings or Settings()
+        self.settings.apply()
+        self.allowed_origins = default_origins() if allowed_origins is None else allowed_origins
+        self.picker = picker
         self.provider_factory = provider_factory
         self.permissions = Permissions(mode, ask=self._ask, live_edits=True)
         self.registry = default_registry()
@@ -103,6 +126,14 @@ class UIState:
             raise ToolError(f"not a folder: {path}")
         with self.idle("opening another folder"):
             self._set_root(target)
+        self.settings.add_recent(str(target))
+
+    def pick(self) -> dict[str, Any]:
+        """The system's own folder dialog (Finder on macOS). None when the user cancels."""
+        try:
+            return {"path": self.picker()}
+        except RuntimeError as e:
+            raise ToolError(str(e))
 
     @contextmanager
     def idle(self, what: str):
@@ -114,8 +145,7 @@ class UIState:
         finally:
             self.busy.release()
 
-    @staticmethod
-    def browse(path: str = "") -> dict[str, Any]:
+    def browse(self, path: str = "") -> dict[str, Any]:
         """Sub-folders of a folder, for the Open Folder dialog."""
         home = Path.home()
         base = Path(path).expanduser().resolve() if path else (home / "Desktop" if (home / "Desktop").is_dir() else home)
@@ -132,8 +162,56 @@ class UIState:
         dirs.sort(key=lambda d: d["name"].lower())
         places = [{"name": n, "path": str(home / n)} for n in ("Desktop", "Documents", "Downloads") if (home / n).is_dir()]
         places.insert(0, {"name": "Home", "path": str(home)})
+        recent = [{"name": Path(p).name or p, "path": p} for p in self.settings.recent()]
         return {"path": str(base), "parent": str(base.parent) if base.parent != base else None,
-                "dirs": dirs, "places": places}
+                "dirs": dirs, "places": places, "recent": recent}
+
+    # ---- settings: keys and Ollama, saved on this machine ----
+    def settings_info(self, with_models: bool = True) -> dict[str, Any]:
+        models = list_models() if with_models else []
+        return {"keys": self.settings.key_status(), "ollama": {"host": ollama_host(), "models": models,
+                "running": bool(models) or self._ollama_up()}, "recent": self.settings.recent()}
+
+    @staticmethod
+    def _ollama_up() -> bool:
+        try:
+            OllamaClient().models(timeout=1)
+            return True
+        except Exception:
+            return False
+
+    def set_key(self, provider: str, key: str) -> dict[str, Any]:
+        try:
+            self.settings.set_key(provider, key)
+        except ValueError as e:
+            raise ToolError(str(e))
+        current = getattr(self.provider, "name", "")
+        spec = None
+        if current == provider:
+            spec = f"{provider}:{self.provider.model}"  # rebuild: its client holds the old key
+        elif key.strip() and current != "ollama" and not os.environ.get(KEY_VARS.get(current, ""), ""):
+            spec = provider  # the model in use has no key: switch to the provider that now has one
+        if spec:
+            try:
+                self.set_model(spec)
+            except (ToolError, ProviderError):
+                pass
+        return self.settings_info(with_models=False)
+
+    def set_ollama(self, host: str) -> dict[str, Any]:
+        self.settings.set_ollama_host(host)
+        try:
+            models = OllamaClient().models(timeout=3)
+        except ProviderError as e:
+            raise ToolError(str(e))
+        return {"host": ollama_host(), "models": models, "running": True}
+
+    def pull_model(self, name: str) -> dict[str, Any]:
+        name = name.strip()
+        if not name or any(c.isspace() for c in name):
+            raise ToolError("type a model name, e.g. qwen2.5-coder:7b")
+        OllamaClient().pull(name)
+        return {"model": name, "models": list_models()}
 
     # ---- agent wiring ----
     def _provider(self, spec: str | None):
@@ -461,7 +539,8 @@ class UIState:
                 "verified": self.ctx.is_verified if self.ctx.file_state.changes else None,
                 "root": str(self.root), "name": self.root.name, "model": self.provider.label,
                 "mode": self.permissions.mode, "modes": list(MODES), "providers": list(PROVIDERS), "local_models": list_models(),
-                "cost": self.cost.report(), "busy": self.busy.locked(), "branch": self.branch()}
+                "cost": self.cost.report(), "busy": self.busy.locked(), "branch": self.branch(),
+                "keys": {p: k["set"] for p, k in self.settings.key_status().items()}}
 
     def branch(self) -> str | None:
         """The workspace's current git branch, or None outside a repository."""
@@ -490,6 +569,41 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
 
         def log_message(self, *args: Any) -> None:  # keep the terminal quiet
             pass
+
+        # ---- the hosted page calls from another origin ----
+        def _origin(self) -> str:
+            return (self.headers.get("Origin") or "").rstrip("/")
+
+        def _origin_ok(self) -> bool:
+            """No Origin (same-origin GET, scripts), our own origin, or an allowed hosted page."""
+            origin = self._origin()
+            if not origin or origin in state.allowed_origins:
+                return True
+            own = {f"http://{self.headers.get('Host', '')}"}
+            if origin in own:
+                return True
+            self._json(403, {"error": f"origin {origin} is not allowed"})
+            return False
+
+        def end_headers(self) -> None:
+            origin = self._origin()
+            if origin and origin in state.allowed_origins:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            super().end_headers()
+
+        def do_OPTIONS(self) -> None:
+            if not self._local_host():
+                return
+            if self._origin() not in state.allowed_origins:
+                return self._json(403, {"error": "origin not allowed"})
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Anvil-Token")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Access-Control-Max-Age", "600")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         # ---- helpers ----
         def _json(self, code: int, obj: Any) -> None:
@@ -522,7 +636,7 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
             return False
 
         def _authorized(self) -> bool:
-            if not self._local_host():
+            if not self._local_host() or not self._origin_ok():
                 return False
             if secrets.compare_digest(self.headers.get("X-Anvil-Token", ""), state.token):
                 return True
@@ -544,6 +658,8 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
             url = urlparse(self.path)
             if url.path in ("/", "/index.html"):
                 return self._page() if self._local_host() else None
+            if url.path == "/api/hello":
+                return self._json(200, {"anvil": True}) if self._local_host() and self._origin_ok() else None
             if not self._authorized():
                 return
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
@@ -558,6 +674,8 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._json(200, {"reviews": state.pending_reviews()})
                 if url.path == "/api/browse":
                     return self._json(200, state.browse(q.get("path", "")))
+                if url.path == "/api/settings":
+                    return self._json(200, state.settings_info())
             except ToolError as e:
                 return self._json(400, {"error": str(e)})
             self._json(404, {"error": "not found"})
@@ -601,6 +719,14 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/open":
                     state.open_folder(data.get("path", ""))
                     return self._json(200, state.info())
+                if path == "/api/pick":
+                    return self._json(200, state.pick())
+                if path == "/api/keys":
+                    return self._json(200, state.set_key(str(data.get("provider", "")), str(data.get("key", ""))))
+                if path == "/api/ollama":
+                    return self._json(200, state.set_ollama(str(data.get("host", ""))))
+                if path == "/api/ollama/pull":
+                    return self._json(200, state.pull_model(str(data.get("model", ""))))
                 if path == "/api/verify":
                     return self._json(200, state.verify_now())
                 if path == "/api/stop":

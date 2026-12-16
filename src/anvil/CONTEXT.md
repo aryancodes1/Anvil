@@ -27,7 +27,8 @@ One job: the code. Each module has one responsibility and one test file.
 | `agent.py` | the loop: call model, run tools, compact, detect repeats, verification gate | `tests/test_agent.py` |
 | `cli.py` | REPL, one-shot mode, `--ui`, slash commands, permission prompts | `tests/test_cli.py` |
 | `env.py` | load API keys from `.env` files | `tests/test_env.py` |
-| `ui/server.py` | local web UI API: files, terminal, streamed agent chat, approvals, live-edit Keep/Undo, Explorer file operations | `tests/test_ui_server.py` |
+| `settings.py` | keys, Ollama host and recent folders saved from the UI (0600 file); native folder dialog | `tests/test_settings.py` |
+| `ui/server.py` | local web UI API: files, terminal, streamed agent chat, approvals, live-edit Keep/Undo, Explorer file operations, settings, CORS for the hosted page | `tests/test_ui_server.py` |
 | `ui/static/index.html` | the VS Code-style page (Monaco editor from CDN, textarea fallback) | browser check |
 
 ## Check

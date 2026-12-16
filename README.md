@@ -20,6 +20,7 @@ What sets it apart:
 ## Contents
 
 - [Quick start](#quick-start)
+- [Use it from the website](#use-it-from-the-website)
 - [API keys](#api-keys)
 - [Models and providers](#models-and-providers)
 - [Using the terminal](#using-the-terminal)
@@ -50,7 +51,8 @@ Put `anvil` on your PATH (optional):
 mkdir -p ~/.local/bin && ln -sf "$PWD/.venv/bin/anvil" ~/.local/bin/anvil
 ```
 
-Add an API key (see [API keys](#api-keys)), then open any project:
+Then open any project, and add an API key or a local model in **⚙ Settings** (see
+[API keys](#api-keys)):
 
 ```bash
 cd ~/code/my-project
@@ -61,9 +63,38 @@ anvil               # or the terminal
 On macOS you can also double-click [`scripts/Anvil.command`](scripts/Anvil.command). Copy it to
 your Desktop if you like. It asks which folder to open and starts the editor.
 
+## Use it from the website
+
+The editor is also hosted at **https://anvil-ui.vercel.app**. The website is only the screen: the
+agent still runs on your computer, because it has to open your folders, run your tests and reach
+Ollama on localhost. Your files, keys and model traffic never pass through Vercel.
+
+```bash
+pipx install git+https://github.com/aryancodes1/Anvil   # once
+anvil --ui --web                                         # in any folder
+```
+
+`--web` opens the website with a one-time link (`#port=…&token=…`). The token is in the URL
+fragment, which browsers never send to the website, and the page removes it from the address bar
+at once. Anvil answers only the website's own origin (CORS allow-list) and still needs the token
+on every call. Chrome may ask to allow "local network access" the first time: allow it. Safari
+blocks an https page from calling http://127.0.0.1, so use Chrome, Edge or Firefox, or plain
+`anvil --ui`.
+
+To host the page yourself, deploy this repo to Vercel (it ships [`vercel.json`](vercel.json);
+only `src/anvil/ui/static` is published) and start Anvil with `ANVIL_WEB_URL=https://your-site`.
+`ANVIL_ALLOWED_ORIGINS` (comma-separated) allows more origins.
+
 ## API keys
 
-Anvil reads keys from, in this order:
+The easy way: open **⚙ Settings** in the editor (bottom left), paste a key and press Save. It is
+stored on your computer only, in `~/.config/anvil/settings.json` with owner-only permissions
+(`$ANVIL_CONFIG_DIR` moves it). The page is never sent a key back, only whether one is set and
+its last 4 characters. A key saved in Settings wins over the same variable in your shell, so what
+Settings shows is what runs. If the model in use has no key, saving one switches to that
+provider.
+
+Anvil also reads keys, for the terminal and scripts, from:
 
 1. variables already set in your shell;
 2. a `.env` file in the project you open;
@@ -122,6 +153,11 @@ and then tells you to switch model. `openai/gpt-oss-120b` is much more reliable 
 3. Run `anvil -m ollama:qwen2.5-coder:7b`. The editor's model box lists every model you have
    installed.
 
+In the editor, **⚙ Settings → Local models** does all of this: set the Ollama server (another
+machine on your network works, e.g. `http://192.168.1.20:11434`), see the installed models and
+click one to use it, or type a name and press **Pull** to download it. The server address is
+saved with your settings.
+
 Anvil talks to Ollama's native API so it can set the context window. Ollama's own default
 silently cuts long prompts. The window is `OLLAMA_NUM_CTX`, default 32768, and `OLLAMA_HOST`
 points Anvil at another machine. Models without native tool calling still work: Anvil describes
@@ -164,7 +200,9 @@ Commands inside a session:
 browser. It listens on localhost only. Every API call needs a token that is new on each launch,
 and the server checks the Host header to block DNS-rebinding attacks.
 
-- **Explorer.** Browse the project, or use **Open Folder…** (⌘O) to switch to any folder.
+- **Explorer.** Browse the project, or use **Open Folder…** (⌘O) to switch to any folder:
+  **Choose a folder…** opens your system's own folder window (Finder on macOS), or browse, type
+  a path, or click a recent folder.
   - Right-click a file or folder for New File, New Folder, Rename (F2 or ↩), Delete (⌘⌫; asks
     first, then moves to the Trash), Duplicate, Copy Path (⌥⌘C), Copy Relative Path and Reveal
     in Finder (⌥⌘R).

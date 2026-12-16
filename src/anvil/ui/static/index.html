@@ -154,6 +154,29 @@
   #picker .list div:hover { background: var(--hover); }
   #picker .foot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 14px; align-items: center; }
   #picker .foot .err { color: var(--red); margin-right: auto; font-size: 12px; }
+  #picker .recent { padding: 0 14px 8px; font-size: 12px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  #picker .recent button { background: none; border: 1px solid var(--border); border-radius: 10px; padding: 2px 9px; color: var(--text); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #picker .native { margin: 0 14px 10px; background: var(--accent); color: #fff; border: 0; border-radius: 3px; padding: 7px 0; font-weight: 600; }
+  .dlg-bg { position: fixed; inset: 0; background: #000a; display: none; align-items: flex-start; justify-content: center; z-index: 60; overflow: auto; }
+  .dlg { margin: 50px 0; width: min(560px, 94vw); background: var(--side); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 30px #000a; padding: 18px 20px; }
+  .dlg h2 { margin: 0 0 4px; font-size: 16px; color: #fff; }
+  .dlg h3 { margin: 18px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .dlg p { margin: 4px 0 10px; color: var(--muted); line-height: 1.45; }
+  .dlg code, .dlg pre { font: 12px var(--mono); background: #111; border-radius: 3px; padding: 1px 5px; color: #ddd; }
+  .dlg pre { padding: 8px 10px; white-space: pre-wrap; word-break: break-all; user-select: all; }
+  .dlg .row { display: flex; gap: 6px; align-items: center; margin: 6px 0; }
+  .dlg .row label { width: 92px; flex: none; }
+  .dlg input { flex: 1; min-width: 0; background: var(--input); color: var(--text); border: 1px solid transparent; border-radius: 3px; height: 28px; padding: 0 8px; font: 12px var(--mono); }
+  .dlg input:focus { border-color: var(--accent); outline: none; }
+  .dlg button { background: #3a3d41; border: 0; border-radius: 3px; padding: 5px 12px; white-space: nowrap; }
+  .dlg button.primary { background: var(--accent); color: #fff; }
+  .dlg .st { font-size: 11px; width: 130px; line-height: 1.2; flex: none; color: var(--muted); }
+  .dlg .st.ok { color: var(--green); }
+  .dlg .models { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+  .dlg .models button { border-radius: 10px; padding: 3px 10px; font: 12px var(--mono); }
+  .dlg .msg-line { min-height: 18px; font-size: 12px; margin-top: 6px; }
+  .dlg .msg-line.err { color: var(--red); } .dlg .msg-line.ok { color: var(--green); }
+  .dlg .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
   .open-btn { margin: 4px 12px 8px; background: var(--accent); color: #fff; border: 0; border-radius: 2px; padding: 5px 0; }
   #plan { margin: 0 12px 6px; border: 1px solid var(--border); border-radius: 6px; background: #1f1f1f; display: none; flex: none; }
   #plan .ph { display: flex; justify-content: space-between; padding: 6px 10px; font-size: 11px; text-transform: uppercase; color: var(--muted); }
@@ -190,6 +213,7 @@
   <nav id="activity">
     <button class="on" title="Explorer"><svg viewBox="0 0 24 24"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5"/></svg></button>
     <button title="Agent" id="focus-chat"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg></button>
+    <button title="Settings: API keys and local models" id="open-settings" style="margin-top:auto;margin-bottom:6px"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
   </nav>
 
   <aside id="sidebar">
@@ -211,7 +235,7 @@
         <button id="review-undo" title="Restore this file to how it was before the agent changed it">Undo</button>
         <button id="review-keep" class="keep" title="Accept the agent's changes to this file">Keep</button></div>
       <div id="welcome"><div class="big">Anvil</div>
-        <div class="keys">Open Folder… (⌘O) to pick any project<br>Open a file from the Explorer<br>⌘S / Ctrl+S save · ⌘J / Ctrl+J toggle terminal<br>Ask the agent on the right</div></div>
+        <div class="keys">Open Folder… (⌘O) to pick any project<br>⚙ Settings to add an API key or a local Ollama model<br>Open a file from the Explorer<br>⌘S / Ctrl+S save · ⌘J / Ctrl+J toggle terminal<br>Ask the agent on the right</div></div>
     </div>
     <div id="panel">
       <div class="resize-y" id="resize-term"></div>
@@ -253,20 +277,63 @@
 
 <div id="picker-bg"><div id="picker">
   <div class="head">Open Folder</div>
+  <button class="native" id="pk-native">Choose a folder…</button>
+  <div class="recent" id="pk-recent"></div>
   <div class="path"><button id="pk-up" title="Parent folder">↑</button><input id="pk-path" spellcheck="false"></div>
   <div class="places" id="pk-places"></div>
   <div class="list" id="pk-list"></div>
   <div class="foot"><span class="err" id="pk-err"></span><button id="pk-cancel">Cancel</button><button class="primary" id="pk-open">Open</button></div>
 </div></div>
 
+<div class="dlg-bg" id="settings-bg"><div class="dlg">
+  <h2>Settings</h2>
+  <p>Keys are saved on this computer only (<code>~/.config/anvil/settings.json</code>, readable by you alone). They are never sent back to this page or to the website.</p>
+  <h3>Cloud models: API keys</h3>
+  <div id="key-rows"></div>
+  <h3>Local models: Ollama</h3>
+  <p>Free and offline. Install from <a href="https://ollama.com/download" target="_blank" rel="noopener" style="color:#4daafc">ollama.com</a>, then connect. Another computer on your network works too, e.g. <code>http://192.168.1.20:11434</code>.</p>
+  <div class="row"><label>Server</label><input id="ol-host" spellcheck="false" placeholder="http://127.0.0.1:11434"><button id="ol-connect">Connect</button></div>
+  <div class="models" id="ol-models"></div>
+  <div class="row"><label>Download</label><input id="ol-pull-name" spellcheck="false" placeholder="model name, e.g. qwen2.5-coder:7b"><button id="ol-pull">Pull</button></div>
+  <div class="msg-line" id="set-msg"></div>
+  <div class="foot"><button class="primary" id="set-close">Done</button></div>
+</div></div>
+
+<div class="dlg-bg" id="connect-bg"><div class="dlg">
+  <h2>Connect to Anvil on your computer</h2>
+  <p>This page is only the screen. The agent runs on your own computer, so it can open your folders, run your tests and talk to local models. Your files and keys never pass through this website.</p>
+  <h3>1 · Install once (Python 3.10+)</h3>
+  <pre>pipx install git+https://github.com/aryancodes1/Anvil</pre>
+  <h3>2 · Start it</h3>
+  <pre>anvil --ui --web</pre>
+  <p>That opens this page again, already connected. You can then open any folder and add your API key in Settings.</p>
+  <h3>Already running?</h3>
+  <div class="row"><input id="cn-link" spellcheck="false" placeholder="paste the link Anvil printed in the terminal"><button class="primary" id="cn-go">Connect</button></div>
+  <div class="msg-line err" id="cn-msg"></div>
+</div></div>
+
 <script>
-const TOKEN = "__ANVIL_TOKEN__";
+let TOKEN = "__ANVIL_TOKEN__";
+const HOSTED = TOKEN.startsWith("__ANVIL");  // not filled in: this page came from the website, not from Anvil
+let BASE = "";
+if (HOSTED) {
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (h.get("token")) {  // the link Anvil opened; keep it for reloads of this tab only, then hide it from the address bar
+    sessionStorage.setItem("anvil", JSON.stringify({ port: h.get("port") || "7878", token: h.get("token") }));
+    history.replaceState(null, "", location.pathname);
+  }
+  const saved = JSON.parse(sessionStorage.getItem("anvil") || "null");
+  TOKEN = saved ? saved.token : "";
+  BASE = "http://127.0.0.1:" + (saved ? saved.port : "7878");
+}
+window.addEventListener("hashchange", () => { if (HOSTED && location.hash.includes("token=")) location.reload(); });
+const FETCH_EXTRA = HOSTED ? { targetAddressSpace: "loopback" } : {};  // Chrome's local network access
 const $ = (id) => document.getElementById(id);
 const state = { reviews: {}, decorations: null, zones: [], tabs: [], active: null, open: new Set([""]), monaco: null, editor: null, busy: false,
                 termHistory: [], termIdx: 0 };
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, { ...opts, headers: { "X-Anvil-Token": TOKEN, "Content-Type": "application/json", ...(opts.headers || {}) } });
+  const res = await fetch(BASE + path, { ...FETCH_EXTRA, ...opts, headers: { "X-Anvil-Token": TOKEN, "Content-Type": "application/json", ...(opts.headers || {}) } });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
@@ -811,7 +878,7 @@ async function sendChat() {
     }
   };
   try {
-    const res = await fetch("/api/chat", { method: "POST", headers: { "X-Anvil-Token": TOKEN, "Content-Type": "application/json" },
+    const res = await fetch(BASE + "/api/chat", { ...FETCH_EXTRA, method: "POST", headers: { "X-Anvil-Token": TOKEN, "Content-Type": "application/json" },
       body: JSON.stringify({ text }) });
     if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || res.statusText); }
     const reader = res.body.getReader();
@@ -843,6 +910,8 @@ async function browse(path) {
     $("pk-path").value = r.path;
     $("pk-places").innerHTML = "";
     r.places.forEach((pl) => { const b = document.createElement("button"); b.textContent = pl.name; b.onclick = () => browse(pl.path); $("pk-places").appendChild(b); });
+    const rec = $("pk-recent"); rec.innerHTML = (r.recent || []).length ? "Recent:" : "";
+    (r.recent || []).forEach((d) => { const b = document.createElement("button"); b.textContent = d.name; b.title = d.path + " (click to open)"; b.onclick = () => openFolder(d.path); rec.appendChild(b); });
     const list = $("pk-list"); list.innerHTML = "";
     if (!r.dirs.length) list.innerHTML = '<div style="color:var(--muted);cursor:default">No sub-folders</div>';
     r.dirs.forEach((d) => { const el = document.createElement("div"); el.textContent = "📁  " + d.name; el.title = "Double-click to open in Anvil";
@@ -870,10 +939,92 @@ async function openFolder(path) {
 $("open-folder").onclick = showPicker;
 $("open-folder-icon").onclick = showPicker;
 $("pk-cancel").onclick = hidePicker;
+$("pk-native").onclick = async () => {
+  $("pk-err").textContent = "";
+  $("pk-native").disabled = true; $("pk-native").textContent = "Choose in the window that opened…";
+  try { const r = await api("/api/pick", { method: "POST", body: "{}" }); if (r.path) await openFolder(r.path); }
+  catch (e) { $("pk-err").textContent = e.message; }
+  $("pk-native").disabled = false; $("pk-native").textContent = "Choose a folder…";
+};
 $("pk-up").onclick = () => picker.parent && browse(picker.parent);
 $("pk-open").onclick = () => openFolder($("pk-path").value.trim() || picker.path);
 $("pk-path").onkeydown = (e) => { if (e.key === "Enter") browse($("pk-path").value.trim()); if (e.key === "Escape") hidePicker(); };
 $("picker-bg").onclick = (e) => { if (e.target === $("picker-bg")) hidePicker(); };
+
+/* ---------- settings: API keys and Ollama ---------- */
+const KEY_INFO = { anthropic: ["Anthropic", "sk-ant-…", "https://console.anthropic.com/settings/keys"],
+  openai: ["OpenAI", "sk-…", "https://platform.openai.com/api-keys"], groq: ["Groq", "gsk_…", "https://console.groq.com/keys"] };
+const setMsg = (text, cls = "") => { $("set-msg").textContent = text; $("set-msg").className = "msg-line " + cls; };
+function renderKeys(keys) {
+  const box = $("key-rows"); box.innerHTML = "";
+  for (const [p, [label, ph, url]] of Object.entries(KEY_INFO)) {
+    const k = keys[p] || {};
+    const row = document.createElement("div"); row.className = "row";
+    row.innerHTML = `<label><a href="${url}" target="_blank" rel="noopener" style="color:inherit" title="Get a key">${label} ↗</a></label>
+      <input type="password" autocomplete="off" spellcheck="false" placeholder="${k.set ? "saved " + esc(k.hint) + " · paste to replace" : ph}">
+      <span class="st ${k.set ? "ok" : ""}">${k.set ? "✓ " + (k.source === "ui" ? "saved" : "from " + esc(k.variable)) : "not set"}</span>
+      <button class="primary">Save</button><button title="Remove this key" style="visibility:${k.source === "ui" ? "visible" : "hidden"}">✕</button>`;
+    const input = row.querySelector("input"), [save, del] = row.querySelectorAll("button");
+    const send = async (key) => {
+      try { const r = await api("/api/keys", { method: "POST", body: JSON.stringify({ provider: p, key }) });
+        renderKeys(r.keys); setMsg(key ? label + " key saved. Choose a " + p + ": model from the list in the Agent panel." : label + " key removed.", "ok"); loadInfo(); }
+      catch (e) { setMsg(e.message, "err"); }
+    };
+    save.onclick = () => input.value.trim() ? send(input.value.trim()) : setMsg("Paste a key first.", "err");
+    input.onkeydown = (e) => { if (e.key === "Enter") save.onclick(); };
+    del.onclick = () => send("");
+    box.appendChild(row);
+  }
+}
+function renderOllama(o) {
+  $("ol-host").value = o.host || "";
+  const box = $("ol-models"); box.innerHTML = "";
+  if (!o.running) { box.innerHTML = '<span style="color:var(--muted);font-size:12px">Ollama is not running at this address.</span>'; return; }
+  if (!o.models.length) { box.innerHTML = '<span style="color:var(--muted);font-size:12px">Connected. No models yet: download one below.</span>'; return; }
+  for (const m of o.models) {
+    const b = document.createElement("button"); b.textContent = m; b.title = "Use " + m;
+    b.onclick = async () => { $("model").value = "ollama:" + m; await $("model").onchange(); setMsg("Using ollama:" + m, "ok"); };
+    box.appendChild(b);
+  }
+}
+async function showSettings() {
+  $("settings-bg").style.display = "flex"; setMsg("Loading…");
+  try { const s = await api("/api/settings"); renderKeys(s.keys); renderOllama(s.ollama); setMsg(""); }
+  catch (e) { setMsg(e.message, "err"); }
+}
+const hideSettings = () => { $("settings-bg").style.display = "none"; };
+$("open-settings").onclick = showSettings;
+$("set-close").onclick = hideSettings;
+$("settings-bg").onclick = (e) => { if (e.target === $("settings-bg")) hideSettings(); };
+$("ol-connect").onclick = async () => {
+  setMsg("Connecting…");
+  try { const o = await api("/api/ollama", { method: "POST", body: JSON.stringify({ host: $("ol-host").value.trim() }) }); renderOllama(o); setMsg(`Connected: ${o.models.length} model(s).`, "ok"); loadInfo(); }
+  catch (e) { renderOllama({ host: $("ol-host").value, running: false, models: [] }); setMsg(e.message, "err"); }
+};
+$("ol-host").onkeydown = (e) => { if (e.key === "Enter") $("ol-connect").onclick(); };
+$("ol-pull").onclick = async () => {
+  const name = $("ol-pull-name").value.trim();
+  if (!name) return setMsg("Type a model name from ollama.com/library.", "err");
+  $("ol-pull").disabled = true; setMsg("Downloading " + name + "… (large models take a few minutes)");
+  try { const r = await api("/api/ollama/pull", { method: "POST", body: JSON.stringify({ model: name }) });
+    renderOllama({ host: $("ol-host").value, running: true, models: r.models }); setMsg(name + " is ready.", "ok"); loadInfo(); }
+  catch (e) { setMsg(e.message, "err"); }
+  $("ol-pull").disabled = false;
+};
+
+/* ---------- connecting the website to Anvil on this computer ---------- */
+function showConnect(problem) {
+  $("connect-bg").style.display = "flex";
+  $("cn-msg").textContent = problem || "";
+}
+$("cn-go").onclick = () => {
+  const link = $("cn-link").value.trim();
+  const h = new URLSearchParams(link.includes("#") ? link.split("#")[1] : "");
+  if (!h.get("token")) { $("cn-msg").textContent = "That link has no token. Copy the whole line that starts with https:// from the terminal."; return; }
+  sessionStorage.setItem("anvil", JSON.stringify({ port: h.get("port") || "7878", token: h.get("token") }));
+  location.reload();
+};
+$("cn-link").onkeydown = (e) => { if (e.key === "Enter") $("cn-go").onclick(); };
 
 /* ---------- plan + verification ---------- */
 const PLAN_ICONS = { done: "✓", in_progress: "◐", failed: "✗", pending: "○" };
@@ -953,16 +1104,26 @@ $("new-chat").onclick = async () => { if (state.busy) return; await api("/api/cl
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveActive(); }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") { e.preventDefault(); showPicker(); }
-  if (e.key === "Escape") hidePicker();
+  if (e.key === "Escape") { hidePicker(); hideSettings(); }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") { e.preventDefault(); const p = $("panel"); const hidden = p.style.display === "none"; p.style.display = hidden ? "flex" : "none"; $("center").style.setProperty("--term-h", hidden ? "220px" : "0px"); }
 });
 window.addEventListener("beforeunload", (e) => { if (state.tabs.some((t) => t.dirty)) { e.preventDefault(); e.returnValue = ""; } });
 
 (async () => {
+  if (HOSTED && !TOKEN) return showConnect();
+  let info;
+  try { info = await api("/api/info"); }
+  catch (e) {
+    if (HOSTED) return showConnect(`Can't reach Anvil at ${BASE} (${e.message}). Is it still running? Start it again with anvil --ui --web, and allow "local network access" if the browser asks.`);
+  }
   const startBusy = await loadInfo().then(() => state.startBusy).catch((e) => addMsg("error", e.message));
   renderTree();
   $("term-prompt").textContent = "$";
   addMsg("notice", "Anvil is ready. Ask it to build, fix or explain something in this project.");
+  if (info && !Object.values(info.keys || {}).some(Boolean) && !(info.local_models || []).length) {
+    addMsg("notice", "No model is set up yet. Add an API key or connect Ollama in Settings (⚙ bottom left).");
+    showSettings();
+  }
   await initEditor();
   activate(null);
   loadReviews();

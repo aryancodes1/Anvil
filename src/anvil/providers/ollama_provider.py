@@ -83,6 +83,14 @@ class OllamaClient:
         with self._open("GET", "/api/tags", None, timeout) as resp:
             return [m["name"] for m in json.loads(resp.read()).get("models", [])]
 
+    def pull(self, name: str, timeout: float = 3600) -> dict[str, Any]:
+        """Download a model (`ollama pull`). Blocks until Ollama reports success or an error."""
+        with self._open("POST", "/api/pull", {"model": name, "stream": False}, timeout) as resp:
+            data = json.loads(resp.read() or b"{}")
+        if data.get("error"):
+            raise OllamaHTTPError(500, data["error"])
+        return data
+
 
 def list_models(client: Any = None) -> list[str]:
     """Installed local models, or [] when Ollama is not running."""

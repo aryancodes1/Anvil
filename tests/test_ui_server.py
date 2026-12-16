@@ -490,3 +490,83 @@ def test_clear_resets_plan_and_learned_checks(ui):
     state.ctx.learned_checks = [Check("true", "true")]
     req(base, "/api/clear", state, "POST", {})
     assert state.ctx.plan == [] and state.ctx.learned_checks == []
+
+
+ORIGIN = "https://anvil-ui.vercel.app"
+
+
+def req_origin(base, path, state, origin, method="GET", body=None):
+    headers = {"Content-Type": "application/json", "X-Anvil-Token": state.token, "Origin": origin}
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request(base + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            return resp.status, dict(resp.headers), resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read().decode()
+
+
+def test_hosted_page_origin_gets_cors_others_refused(ui):
+    state, _, base = ui
+    state.allowed_origins = {ORIGIN}
+    code, headers, _ = req_origin(base, "/api/info", state, ORIGIN)
+    assert code == 200 and headers["Access-Control-Allow-Origin"] == ORIGIN
+    code, headers, _ = req_origin(base, "/api/info", state, "https://evil.example.com")
+    assert code == 403 and "Access-Control-Allow-Origin" not in headers
+    code, headers, _ = req_origin(base, "/api/info", state, base)  # the local page itself
+    assert code == 200
+    code, headers, _ = req_origin(base, "/api/info", state, ORIGIN, method="OPTIONS")
+    assert code == 204 and "X-Anvil-Token" in headers["Access-Control-Allow-Headers"]
+    assert headers["Access-Control-Allow-Private-Network"] == "true"
+    assert req_origin(base, "/api/info", state, "https://evil.example.com", method="OPTIONS")[0] == 403
+    code, body = req(base, "/api/hello", state, token=False)
+    assert code == 200 and json.loads(body)["anvil"] is True
+
+
+def test_keys_saved_from_ui_never_returned(ui, monkeypatch):
+    state, provider, base = ui
+    provider.name = "anthropic"
+    code, body = req(base, "/api/keys", state, "POST", {"provider": "groq", "key": "gsk_secretvalue9876"})
+    assert code == 200 and "gsk_secretvalue9876" not in body
+    data = json.loads(body)
+    assert data["keys"]["groq"]["set"] and data["keys"]["groq"]["hint"] == "…9876"
+    assert provider.spec == "groq"  # the model in use had no key, so it switched
+    assert json.loads(req(base, "/api/info", state)[1])["keys"]["groq"] is True
+    assert "gsk_secretvalue9876" not in req(base, "/api/settings", state)[1]
+    assert req(base, "/api/keys", state, "POST", {"provider": "nope", "key": "x"})[0] == 400
+    req(base, "/api/keys", state, "POST", {"provider": "groq", "key": ""})
+    assert json.loads(req(base, "/api/info", state)[1])["keys"]["groq"] is False
+
+
+def test_pick_folder_and_recent(ui, tmp_path):
+    state, _, base = ui
+    other = tmp_path / "picked"
+    other.mkdir()
+    state.picker = lambda: str(other)
+    assert json.loads(req(base, "/api/pick", state, "POST", {})[1]) == {"path": str(other)}
+    state.picker = lambda: None
+    assert json.loads(req(base, "/api/pick", state, "POST", {})[1]) == {"path": None}
+    req(base, "/api/open", state, "POST", {"path": str(other)})
+    browse = json.loads(req(base, "/api/browse?path=" + str(tmp_path), state)[1])
+    assert browse["recent"][0]["path"] == str(other.resolve())
+
+
+def test_ollama_settings(ui, monkeypatch):
+    state, _, base = ui
+    import anvil.ui.server as server
+
+    class FakeClient:
+        def __init__(self, host=None):
+            pass
+
+        def models(self, timeout=1.5):
+            return ["qwen2.5-coder:7b"]
+
+        def pull(self, name):
+            return {"status": "success"}
+
+    monkeypatch.setattr(server, "OllamaClient", FakeClient)
+    code, body = req(base, "/api/ollama", state, "POST", {"host": "localhost:11500"})
+    assert code == 200 and json.loads(body) == {"host": "http://localhost:11500", "models": ["qwen2.5-coder:7b"], "running": True}
+    assert req(base, "/api/ollama/pull", state, "POST", {"model": "llama3.2"})[0] == 200
+    assert req(base, "/api/ollama/pull", state, "POST", {"model": ""})[0] == 400

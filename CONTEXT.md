@@ -28,16 +28,17 @@ Each step's check is its test file; a step is done when `pytest tests/<file>` pa
 | 19 | Live edits in the UI: real files, inline diff, Keep/Undo per file | `src/anvil/ui/`, `permissions.py` | `tests/test_ui_server.py`, `tests/test_permissions.py` + browser check | done |
 | 20 | Groq pacing (0.5 s between calls) and wait-and-retry on rate limits | `providers/openai_provider.py` | `tests/test_provider_openai.py` | done |
 | 21 | Explorer file operations: new, rename, move (drag), delete to Trash, duplicate, copy path, reveal | `ui/server.py`, `ui/static/index.html` | `tests/test_ui_server.py` + browser check | done |
+| 22 | Hosted page on Vercel + local agent: Settings panel for API keys, Ollama server/models/pull, native folder dialog, recent folders, CORS allow-list, `anvil --ui --web` | `settings.py`, `ui/server.py`, `ui/static/index.html`, `vercel.json` | `tests/test_settings.py`, `tests/test_ui_server.py` + browser check | done (local + cross-origin check; Vercel deploy needs an account) |
 
 ## Next steps (not started)
 
 | # | Step | Why |
 |---|---|---|
-| 22 | Parallel read-only tool calls | faster exploration in big repos |
-| 23 | Sub-agent for wide searches (own context, returns a summary) | keeps the main context clean |
-| 24 | MCP client | plug in external tools |
-| 25 | Tree-sitter symbol extraction (optional dependency) | more accurate than regex for C++/Java |
-| 26 | Eval suite on real repos | measure edit success and cost per task |
+| 23 | Parallel read-only tool calls | faster exploration in big repos |
+| 24 | Sub-agent for wide searches (own context, returns a summary) | keeps the main context clean |
+| 25 | MCP client | plug in external tools |
+| 26 | Tree-sitter symbol extraction (optional dependency) | more accurate than regex for C++/Java |
+| 27 | Eval suite on real repos | measure edit success and cost per task |
 
 ## Check
 

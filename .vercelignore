@@ -1,0 +1,9 @@
+# The hosted site is only the static page in src/anvil/ui/static. Never upload keys or local state.
+.env
+.env.*
+.venv
+.anvil
+**/__pycache__
+.pytest_cache
+*.egg-info
+tests
