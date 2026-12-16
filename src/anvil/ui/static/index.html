@@ -102,7 +102,7 @@
   .chat-controls { display: flex; gap: 6px; padding: 0 12px 8px; flex: none; }
   .chat-controls input, .chat-controls select { background: var(--input); color: var(--text); border: 1px solid transparent;
     border-radius: 2px; height: 24px; padding: 0 6px; font: 12px inherit; min-width: 0; }
-  .chat-controls input { flex: 1; }
+  .chat-controls input, #model { flex: 1; min-width: 0; }
   .chat-controls input:focus, .chat-controls select:focus, #prompt:focus { outline: 1px solid var(--accent); }
   #messages { flex: 1; overflow: auto; padding: 4px 12px 12px; display: flex; flex-direction: column; gap: 10px; }
   .msg { line-height: 1.5; word-wrap: break-word; }
@@ -297,14 +297,7 @@
       <span class="actions"><button id="verify-now" title="Run the project's checks">✓ Verify</button><button id="undo" title="Undo last agent file change">↶</button><button id="new-chat" title="New conversation">＋</button></span>
     </div>
     <div class="chat-controls">
-      <input id="model" list="models" title="provider:model" spellcheck="false">
-      <datalist id="models">
-        <option value="groq:openai/gpt-oss-20b"><option value="groq:openai/gpt-oss-120b">
-        <option value="anthropic:claude-opus-5-5"><option value="anthropic:claude-sonnet-5-5"><option value="anthropic:claude-haiku-5-5">
-        <option value="openai:gpt-6-astra">
-        <option value="gemini:gemini-2.5-flash-lite" label="cheapest"><option value="gemini:gemini-3.5-flash-lite"><option value="gemini:gemini-3.5-flash">
-        <option value="ollama:qwen2.5-coder">
-      </datalist>
+      <select id="model" title="Model: providers with a key, and your local Ollama models"></select>
       <select id="mode" title="Permission mode"></select>
     </div>
     <div id="plan"><div class="ph"><span>Plan</span><span id="plan-count"></span></div><div class="bar"><i id="plan-bar"></i></div><ol id="plan-list"></ol></div>
@@ -401,19 +394,37 @@ function costLabel(report) {
   const dollars = report.match(/\$[\d.]+/);  // tokens have their own Σ label next to this
   return dollars ? dollars[0] + (report.includes("partial") ? "+" : "") : "";
 }
+/* ---------- model picker: every provider with a key, plus local Ollama models ---------- */
+const CATALOG = {
+  anthropic: ["Anthropic", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]],
+  openai: ["OpenAI", ["gpt-6-astra"]],
+  gemini: ["Google Gemini", ["gemini-2.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"]],
+  groq: ["Groq", ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]],
+};
+const MODEL_NOTES = { "gemini-2.5-flash-lite": "cheapest" };
+function renderModels(info) {
+  const sel = $("model"), keys = info.keys || {};
+  sel.innerHTML = "";
+  const group = (label) => { const g = document.createElement("optgroup"); g.label = label; sel.appendChild(g); return g; };
+  const add = (g, spec, text, disabled = false) => { const o = new Option(text, spec); o.disabled = disabled; g.appendChild(o); };
+  const ready = Object.entries(CATALOG).filter(([p]) => keys[p]), missing = Object.entries(CATALOG).filter(([p]) => !keys[p]);
+  for (const [p, [label, models]] of ready) { const g = group(label); models.forEach((m) => add(g, p + ":" + m, m + (MODEL_NOTES[m] ? "  (" + MODEL_NOTES[m] + ")" : ""))); }
+  if ((info.local_models || []).length) { const g = group("Local (Ollama, offline)"); info.local_models.forEach((m) => add(g, "ollama:" + m, m)); }
+  if (missing.length) { const g = group("Add a key in ⚙ Settings to use"); missing.forEach(([p, [label]]) => add(g, "", label, true)); }
+  const other = group("Other"); add(other, "__custom__", "Type a model name…");
+  if (![...sel.options].some((o) => o.value === info.model)) { const g = group("Current"); add(g, info.model, info.model); }
+  sel.value = info.model;
+  state.model = info.model;
+}
 async function loadInfo() {
   const info = await api("/api/info");
   $("root-name").textContent = info.name;
   $("root-name").title = info.root;
   state.root = info.root;
   $("title-text").textContent = info.name + " — Anvil";
-  $("model").value = info.model;
+  renderModels(info);
   $("st-model").textContent = info.model;
   $("st-branch").textContent = "⎇ " + (info.branch || "no-git");
-  const dl = $("models");
-  for (const m of info.local_models || []) {
-    if (![...dl.options].some((o) => o.value === "ollama:" + m)) { const o = document.createElement("option"); o.value = "ollama:" + m; o.label = "local · offline"; dl.prepend(o); }
-  }
   const v = info.verified === true ? "✓ verified" : info.verified === false ? "⚠ unverified changes" : "";
   $("st-checks").textContent = (info.checks.length ? "checks: " + info.checks.map((c) => c.name).join(", ") : "no checks detected") + (v ? " · " + v : "");
   $("st-checks").title = info.checks.map((c) => c.command).join("\n");
@@ -1224,7 +1235,11 @@ function renderRecs(o) {
     box.appendChild(row);
   }
 }
-async function useLocal(m) { $("model").value = "ollama:" + m; await $("model").onchange(); setMsg("Using ollama:" + m, "ok"); }
+async function useLocal(m) {
+  try { await api("/api/model", { method: "POST", body: JSON.stringify({ spec: "ollama:" + m }) }); setMsg("Using ollama:" + m, "ok"); addMsg("notice", "model: ollama:" + m); }
+  catch (e) { setMsg(e.message, "err"); }
+  loadInfo();
+}
 const pulls = { byName: {}, timer: null, last: null };
 const gb = (b) => b < 1e9 ? Math.round(b / 1e6) + " MB" : (b / 1e9).toFixed(b < 1e10 ? 2 : 1) + " GB";
 const pullStep = (s) => /^pulling [0-9a-f]{6,}/.test(s) ? "downloading" : s.startsWith("verifying") ? "verifying" : s;
@@ -1390,7 +1405,13 @@ $("term-kill").onclick = () => T.active && termKill(T.active);
 $("refresh").onclick = renderTree;
 $("collapse").onclick = () => { state.open = new Set([""]); renderTree(); };
 $("focus-chat").onclick = () => $("prompt").focus();
-$("model").onchange = async () => { try { await api("/api/model", { method: "POST", body: JSON.stringify({ spec: $("model").value }) }); addMsg("notice", "model: " + $("model").value); } catch (e) { addMsg("error", e.message); } loadInfo(); };
+$("model").onchange = async () => {
+  if ($("model").value === "__custom__") {
+    const spec = prompt("Model as provider:model, e.g. gemini:gemini-3.5-pro or ollama:llama3.2", "");
+    if (!spec) { $("model").value = state.model; return; }
+    const o = new Option(spec, spec); $("model").add(o); $("model").value = spec;
+  }
+  try { await api("/api/model", { method: "POST", body: JSON.stringify({ spec: $("model").value }) }); addMsg("notice", "model: " + $("model").value); } catch (e) { addMsg("error", e.message); } loadInfo(); };
 $("mode").onchange = async () => { await api("/api/mode", { method: "POST", body: JSON.stringify({ mode: $("mode").value }) }); addMsg("notice", "permission mode: " + $("mode").value); };
 $("undo").onclick = async () => { let r; try { r = await api("/api/undo", { method: "POST" }); } catch (e) { addMsg("error", e.message); return; } addMsg("notice", r.restored ? "restored " + r.restored : "nothing to undo"); if (r.restored) { await refreshAfterAgentEdit(); state.reviews = {}; await loadReviews(); renderReviewCard(); } };
 $("new-chat").onclick = async () => { if (state.busy) return; await api("/api/clear", { method: "POST" }); $("messages").innerHTML = ""; renderPlan([]); addMsg("notice", "new conversation"); };
