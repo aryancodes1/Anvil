@@ -16,7 +16,7 @@ from ..messages import (
     STOP_END, STOP_MAX, STOP_OTHER, STOP_REFUSAL, STOP_TOOL,
     Message, Response, ToolCall, Usage,
 )
-from .base import ContextTooLarge, Provider, ProviderError, ToolSpec, get
+from .base import ContextTooLarge, Provider, ProviderError, ToolSpec, get, to_plain
 
 _STOP_MAP = {
     "stop": STOP_END,
@@ -37,7 +37,8 @@ def to_openai_messages(system: str, messages: list[Message]) -> list[dict[str, A
             if m.tool_calls:
                 d["tool_calls"] = [
                     {"id": tc.id, "type": "function",
-                     "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)}}
+                     "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
+                     **({"extra_content": tc.extra} if tc.extra else {})}
                     for tc in m.tool_calls
                 ]
             if d["content"] is None and "tool_calls" not in d:
@@ -297,9 +298,12 @@ class OpenAIProvider(Provider):
                 self._emit(piece)
             for tc in get(delta, "tool_calls") or []:
                 idx = get(tc, "index", 0) or 0
-                slot = slots.setdefault(idx, {"id": "", "name": "", "args": ""})
+                slot = slots.setdefault(idx, {"id": "", "name": "", "args": "", "extra": None})
                 if get(tc, "id"):
                     slot["id"] = get(tc, "id")
+                extra = get(tc, "extra_content")  # Gemini: thought signature, must be sent back
+                if extra:
+                    slot["extra"] = to_plain(extra)
                 fn = get(tc, "function")
                 if get(fn, "name"):
                     slot["name"] = get(fn, "name")
@@ -312,7 +316,8 @@ class OpenAIProvider(Provider):
         for idx in sorted(slots):
             s = slots[idx]
             args, err = parse_arguments(s["args"])
-            calls.append(ToolCall(id=s["id"] or f"call_{idx}", name=s["name"], arguments=args, parse_error=err))
+            calls.append(ToolCall(id=s["id"] or f"call_{idx}", name=s["name"], arguments=args, parse_error=err,
+                                  extra=s["extra"]))
 
         prompt = get(usage_obj, "prompt_tokens", 0) or 0
         cached = get(get(usage_obj, "prompt_tokens_details"), "cached_tokens", 0) or 0
@@ -331,9 +336,19 @@ class OpenAIProvider(Provider):
 class GeminiProvider(OpenAIProvider):
     """Google Gemini through its OpenAI-compatible endpoint. Default: the cheapest model, Flash-Lite."""
     name = "gemini"
-    default_model = "gemini-2.5-flash-lite"
+    default_model = "gemini-3.1-flash-lite"  # cheapest open to new keys; 2.5 Flash-Lite answers 404 for them
     env_key = "GEMINI_API_KEY"
     base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    # Gemini 3 rejects (400) a replayed tool call without its thought signature. Calls made by another
+    # model earlier in the chat have none: Google documents this value for exactly that case.
+    SKIP_SIGNATURE = {"google": {"thought_signature": "skip_thought_signature_validator"}}
+
+    def build_params(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> dict[str, Any]:
+        params = super().build_params(system, messages, tools)
+        for m in params["messages"]:
+            for tc in m.get("tool_calls") or []:
+                tc.setdefault("extra_content", self.SKIP_SIGNATURE)
+        return params
 
 
 class GroqProvider(OpenAIProvider):

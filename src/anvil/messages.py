@@ -15,6 +15,7 @@ class ToolCall:
     name: str
     arguments: dict[str, Any]
     parse_error: str | None = None  # set when the model sent arguments that are not valid JSON
+    extra: dict[str, Any] | None = None  # provider data to send back with the call (Gemini's thought signature)
 
 
 @dataclass

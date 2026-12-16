@@ -395,3 +395,28 @@ def test_retry_after_http_date():
     import time as _t
     d = retry_delay({"retry-after": formatdate(_t.time() + 30, usegmt=True)}, 0)
     assert 25 <= d <= 31
+
+
+def test_gemini_sends_thought_signatures_back():
+    from anvil.messages import Message, ToolCall
+    from anvil.providers.openai_provider import GeminiProvider
+    p = GeminiProvider()
+    sig = {"google": {"thought_signature": "abc"}}
+    msgs = [Message("user", "x"),
+            Message("assistant", "", tool_calls=[ToolCall("1", "read_file", {"path": "a"}, extra=sig)]),
+            Message("tool", "ok", tool_call_id="1"),
+            Message("assistant", "", tool_calls=[ToolCall("2", "read_file", {"path": "b"})]),  # e.g. from another model
+            Message("tool", "ok", tool_call_id="2")]
+    sent = p.build_params("s", msgs, [])["messages"]
+    assert sent[2]["tool_calls"][0]["extra_content"] == sig
+    assert sent[4]["tool_calls"][0]["extra_content"] == GeminiProvider.SKIP_SIGNATURE
+    assert p.model == "gemini-3.1-flash-lite"
+
+
+def test_streamed_extra_content_is_kept():
+    from anvil.providers.openai_provider import GeminiProvider
+    sig = {"google": {"thought_signature": "abc"}}
+    chunk = {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "read_file", "arguments": "{}"},
+                                                     "extra_content": sig}]}, "finish_reason": "tool_calls"}]}
+    r = GeminiProvider().consume([chunk])
+    assert r.message.tool_calls[0].extra == sig

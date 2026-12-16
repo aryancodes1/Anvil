@@ -127,7 +127,7 @@ default model.
 | Anthropic | `anthropic:claude-opus-5-5` | `claude-opus-5-5` | streaming, adaptive thinking, prompt caching, server-side fallbacks; `--effort low…max` |
 | OpenAI | `openai:gpt-6-astra` | `gpt-6-astra` | Chat Completions with streamed tool calls |
 | Groq | `groq:openai/gpt-oss-120b` | `openai/gpt-oss-120b` | fast and cheap; see the rate-limit notes below |
-| Gemini | `gemini:gemini-2.5-flash-lite` | `gemini-2.5-flash-lite` | Google's cheapest model, via its OpenAI-compatible API; `google:` works as an alias |
+| Gemini | `gemini:gemini-3.5-flash` | `gemini-3.1-flash-lite` | the default is Google's cheapest model open to new keys; via its OpenAI-compatible API, with Gemini 3 thought signatures sent back on tool calls; `google:` works as an alias |
 | Ollama | `ollama:qwen2.5-coder:7b` | `qwen2.5-coder` | offline; no key; `local:` works as an alias |
 
 If you don't choose a model, Anvil uses the first provider that has a key, in this order:
