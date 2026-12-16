@@ -9,13 +9,14 @@ import json
 import os
 import re
 import time
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from ..messages import (
     STOP_END, STOP_MAX, STOP_OTHER, STOP_REFUSAL, STOP_TOOL,
     Message, Response, ToolCall, Usage,
 )
-from .base import Provider, ProviderError, ToolSpec, get
+from .base import ContextTooLarge, Provider, ProviderError, ToolSpec, get
 
 _STOP_MAP = {
     "stop": STOP_END,
@@ -87,13 +88,42 @@ def is_transient(e: Exception) -> bool:
     return type(e).__name__ in ("APIConnectionError", "APITimeoutError", "ConnectionError", "TimeoutError")
 
 
+def error_text(e: Exception) -> str:
+    return (str(e) + json.dumps(getattr(e, "body", None) or {}, default=str)).lower()
+
+
 def is_bad_generation(e: Exception) -> bool:
-    """Groq returns 400 tool_use_failed / failed_generation when a model writes an unparsable tool call."""
-    if getattr(e, "status_code", None) != 400:
+    """Groq returns 400 tool_use_failed / failed_generation when a model writes an unparsable tool call.
+    Mid-stream the same failure arrives as an APIError with no status code at all."""
+    if getattr(e, "status_code", None) not in (None, 400):
         return False
-    text = str(e) + json.dumps(getattr(e, "body", None) or {}, default=str)
-    low = text.lower()
+    low = error_text(e)
     return any(k in low for k in ("tool_use_failed", "failed_generation", "parsing failed", "parse tool call"))
+
+
+def max_tokens_limit(e: Exception) -> int | None:
+    """The model's output-token cap named by a 400 such as
+    'max_completion_tokens must be less than or equal to 16384', else None."""
+    if getattr(e, "status_code", None) != 400:
+        return None
+    low = error_text(e)
+    if "max_completion_tokens" not in low and "max_tokens" not in low:
+        return None
+    m = re.search(r"(?:less than or equal to|at most|maximum(?: value)? (?:is|of)|<=)\s*`?(\d+)", low)
+    return int(m.group(1)) if m else None
+
+
+def too_large(e: Exception) -> ContextTooLarge | None:
+    """A 413 'Request too large' (Groq: the request alone exceeds the tokens-per-minute limit)."""
+    low = error_text(e)
+    if getattr(e, "status_code", None) != 413 and "request too large" not in low:
+        return None
+    m = re.search(r"limit\s*:?\s*(\d+)", low)
+    limit = int(m.group(1)) if m else None
+    where = f" ({limit} tokens per minute)" if limit else ""
+    return ContextTooLarge(
+        f"the request is larger than this model's per-request/per-minute token limit{where}; "
+        "the session must be compacted or a model with a bigger limit used", limit)
 
 
 def retry_delay(headers: Any, attempt: int) -> float:
@@ -108,7 +138,10 @@ def retry_delay(headers: Any, attempt: int) -> float:
         try:
             return max(float(ra), 0.5)
         except ValueError:
-            pass
+            try:  # an HTTP date: wait until then
+                return max(parsedate_to_datetime(ra).timestamp() - time.time(), 0.5)
+            except (TypeError, ValueError, IndexError):
+                pass
     # the request limit binds only when it is used up; otherwise the (short) token reset is the one that matters
     names = ["x-ratelimit-reset-tokens"]
     if get_h("x-ratelimit-remaining-requests") == "0" or not get_h("x-ratelimit-reset-tokens"):
@@ -122,6 +155,13 @@ def retry_delay(headers: Any, attempt: int) -> float:
                 total = int(h or 0) * 3600 + int(mi or 0) * 60 + float(sec or 0) + float(ms or 0) / 1000
                 return max(total, 0.5)
     return min(2.0 ** attempt, 60.0)
+
+
+# start time of the last call per endpoint, shared by every provider instance, so switching model
+# (a new instance) does not reset the spacing
+_LAST_CALL: dict[str, float] = {}
+# output-token caps learned from 400s, per (endpoint, model)
+_MAX_TOKENS: dict[tuple[str, str], int] = {}
 
 
 def parse_arguments(raw: str) -> tuple[dict[str, Any], str | None]:
@@ -142,7 +182,6 @@ class OpenAIProvider(Provider):
     env_key = "OPENAI_API_KEY"
     base_url: str | None = None
     min_interval = 0.0  # seconds between the start of consecutive API calls
-    _last_call = 0.0
 
     def _make_client(self) -> Any:
         from openai import OpenAI
@@ -166,22 +205,37 @@ class OpenAIProvider(Provider):
 
     def complete(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> Response:
         params = self.build_params(system, messages, tools)
+        cap = _MAX_TOKENS.get((self._endpoint, self.model))
+        if cap and params["max_completion_tokens"] > cap:
+            params["max_completion_tokens"] = cap
         bad_generations = server_errors = attempt = 0
         waited = 0.0
         while True:
             self._pace()
+            self._streamed = False
             try:
                 stream = self.client.chat.completions.create(**params)
                 return self.consume(stream)
             except Exception as e:
+                big = too_large(e)
+                if big is not None:
+                    raise big from e
+                limit = max_tokens_limit(e)
+                if limit and limit < params["max_completion_tokens"]:
+                    _MAX_TOKENS[(self._endpoint, self.model)] = limit
+                    params["max_completion_tokens"] = limit
+                    self._notice(f"{self.name}: {self.model} allows at most {limit} output tokens; retrying with that")
+                    continue
                 if is_bad_generation(e) and bad_generations < MAX_BAD_GENERATIONS:
                     bad_generations += 1  # the model emitted a malformed tool call; sampling again usually works
-                    self._notice(f"{self.name}: model produced a malformed tool call; retrying")
+                    self._notice(f"{self.name}: model produced a malformed tool call; retrying"
+                                 + self._discard_note())
                     continue
                 if is_transient(e) and server_errors < MAX_SERVER_ERRORS:
                     server_errors += 1
                     wait = min(2.0 ** server_errors, 30.0)
-                    self._notice(f"{self.name}: {getattr(e, 'status_code', None) or 'connection'} error; retrying in {wait:.0f}s")
+                    self._notice(f"{self.name}: {getattr(e, 'status_code', None) or 'connection'} error; "
+                                 f"retrying in {wait:.0f}s" + self._discard_note())
                     self.sleep(wait)
                     continue
                 if getattr(e, "status_code", None) != 429:
@@ -198,13 +252,21 @@ class OpenAIProvider(Provider):
                 self.sleep(wait)
                 waited += wait
 
+    def _discard_note(self) -> str:
+        """When a reply failed after some of its text was already shown, say that text is dropped."""
+        return " (the partial reply above is discarded)" if getattr(self, "_streamed", False) else ""
+
+    @property
+    def _endpoint(self) -> str:
+        return self.base_url or self.name
+
     def _pace(self) -> None:
-        """Keep at least `min_interval` seconds between the starts of consecutive calls."""
+        """Keep at least `min_interval` seconds between the starts of consecutive calls to one endpoint."""
         if self.min_interval > 0:
-            gap = self._last_call + self.min_interval - self.clock()
+            gap = _LAST_CALL.get(self._endpoint, float("-inf")) + self.min_interval - self.clock()
             if gap > 0:
                 self.sleep(gap)
-        self._last_call = self.clock()
+        _LAST_CALL[self._endpoint] = self.clock()
 
     @staticmethod
     def clock() -> float:
@@ -231,6 +293,7 @@ class OpenAIProvider(Provider):
             piece = get(delta, "content")
             if piece:
                 text.append(piece)
+                self._streamed = True
                 self._emit(piece)
             for tc in get(delta, "tool_calls") or []:
                 idx = get(tc, "index", 0) or 0

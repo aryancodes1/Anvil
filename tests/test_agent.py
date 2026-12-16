@@ -203,3 +203,73 @@ def test_summary_warns_when_a_test_is_weakened(ctx):
     summary = [e for e in events if e.kind == "summary"][-1].data
     assert "fewer assertions" in summary["test_warnings"]["test_x.py"][0]
     assert any("Check test_x.py" in e.data.get("text", "") for e in events if e.kind == "notice")
+
+
+def test_request_too_large_compacts_and_retries(ctx):
+    # BUGS.md #6: a Groq 413 over the per-minute token limit used to end the session
+    from anvil.providers.base import ContextTooLarge
+
+    class TooBigOnce(FakeProvider):
+        def complete(self, system, messages, tools):
+            if not getattr(self, "raised", False) and len(messages) > 1:
+                self.raised = True
+                raise ContextTooLarge("request too large (8000 tokens per minute)", limit=8000)
+            return super().complete(system, messages, tools)
+
+    provider = TooBigOnce([reply("summary of work"), reply("answer")])
+    events = []
+    agent = Agent(provider, default_registry(), ctx, "SYS", on_event=events.append,
+                  messages=[Message("user", "old"), Message("assistant", "old reply")])
+    assert agent.run("next") == "answer"
+    assert agent.context.compact_at_tokens == 4800
+    assert any(e.kind == "compact" for e in events)
+    assert len(provider.requests[0]["messages"][0].content) < 8000 * 4  # the summary request fits the limit
+
+
+def test_single_request_too_large_is_reported(ctx):
+    from anvil.providers.base import ContextTooLarge, ProviderError
+
+    class AlwaysTooBig(FakeProvider):
+        def complete(self, system, messages, tools):
+            raise ContextTooLarge("request too large", limit=8000)
+
+    agent = Agent(AlwaysTooBig(), default_registry(), ctx, "SYS")
+    with pytest.raises(ProviderError, match="too big"):
+        agent.run("x" * 100)
+
+
+def test_summary_only_carries_a_plan_set_this_turn(ctx):
+    # BUGS.md #21
+    plan = {"steps": [{"title": "do it", "status": "done"}]}
+    agent, _, events = make(ctx, [call("update_plan", plan), reply("one"), reply("two")])
+    agent.run("first")
+    agent.run("second")
+    summaries = [e.data["plan"] for e in events if e.kind == "summary"]
+    assert summaries[0] and summaries[1] == []
+
+
+def test_stop_ends_the_turn_before_the_next_tool(ctx):
+    # BUGS.md #8 (the agent side of the Stop button)
+    agent, _, events = make(ctx, [call("bash", {"command": "touch x.txt"}), reply("not reached")])
+    agent.on_event = lambda e: (events.append(e), agent.stop() if e.kind == "notice" else None)
+    agent.stop_requested = False
+    real = agent._run_tool
+
+    def run_tool(c):
+        agent.stop()
+        return real(c)
+    agent.provider.script.insert(0, call("bash", {"command": "echo hi"}, id="a"))
+    agent._run_tool = run_tool
+    assert agent.run("go") == "[stopped by the user]"
+    assert not (ctx.root / "x.txt").exists()
+    assert agent.messages[-1].role == "tool"  # the unanswered call got a result
+
+
+def test_writing_shell_command_gets_an_untracked_changes_notice(ctx):
+    # BUGS.md #26
+    agent, _, events = make(ctx, [call("bash", {"command": "echo hi > notes.txt"}), reply("done")], verify_rounds=0)
+    agent.run("write notes")
+    assert any(e.kind == "notice" and "not tracked by Keep/Undo" in e.data["text"] for e in events)
+    agent2, _, events2 = make(ctx, [call("bash", {"command": "ls"}), reply("done")])
+    agent2.run("list")
+    assert not any(e.kind == "notice" and "not tracked" in e.data.get("text", "") for e in events2)

@@ -62,14 +62,14 @@ class Verify(Tool):
     description = (
         "Run the project's deterministic checks (tests, type check, lint, build) and report pass/fail per "
         "check with the failing output. With no arguments it runs the checks detected for this project. "
-        "Pass commands (e.g. ['python3 -m pytest -q tests/test_x.py']) to run specific ones; commands that "
-        "pass are remembered and re-run automatically before the task can finish."
+        "Pass commands (e.g. ['python3 -m pytest -q tests/test_x.py']) to run them as well; the project's own "
+        "checks always run too. Commands that pass are remembered and re-run before the task can finish."
     )
     parameters = {
         "type": "object",
         "properties": {
             "commands": {"type": "array", "items": {"type": "string"},
-                         "description": "Optional exact commands to run instead of the detected checks."},
+                         "description": "Optional extra commands to run in addition to the detected checks."},
         },
     }
     read_only = False  # runs project code: goes through the permission layer
@@ -80,13 +80,17 @@ class Verify(Tool):
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         cmds = [c for c in (args.get("commands") or []) if isinstance(c, str) and c.strip()]
-        checks = [Check(c.split()[0], c) for c in cmds] if cmds else ctx.checks()
+        extra = [Check(c.split()[0], c) for c in cmds]
+        # the model's commands run alongside the project's checks, never instead of them
+        checks = ctx.checks()
+        known = {c.command for c in checks}
+        checks += [c for c in extra if c.command not in known]
         if not checks:
             raise ToolError("no checks detected for this project. Write a deterministic test for the change, "
                             "then call verify with commands=[...] that runs it (e.g. 'python3 -m pytest -q').")
         results = run_checks(checks, ctx.root)
         ctx.record_verification(results)
         if cmds and all_passed(results):
-            ctx.remember_checks(checks)
+            ctx.remember_checks(extra)
         verdict = "ALL CHECKS PASSED" if all_passed(results) else "CHECKS FAILED"
         return ToolResult(f"{verdict}\n{summarize(results)}", is_error=not all_passed(results))

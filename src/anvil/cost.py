@@ -19,7 +19,8 @@ class CostTracker:
         self.prices = PRICES if prices is None else prices
         self.total = Usage()
         self.dollars = 0.0
-        self.priced = True
+        self.priced = True  # every call so far had a known price
+        self.priced_calls = 0
         self.calls = 0
 
     def record(self, model: str, usage: Usage) -> None:
@@ -29,6 +30,7 @@ class CostTracker:
         if p is None:
             self.priced = False
             return
+        self.priced_calls += 1
         self.dollars += (usage.input_tokens * p[0] + usage.output_tokens * p[1]
                          + usage.cache_read_tokens * p[2] + usage.cache_write_tokens * p[3]) / 1_000_000
 
@@ -36,6 +38,6 @@ class CostTracker:
         t = self.total
         s = (f"{self.calls} calls | in {t.input_tokens:,} | out {t.output_tokens:,} | "
              f"cache read {t.cache_read_tokens:,} | cache write {t.cache_write_tokens:,}")
-        if self.dollars or self.priced:
+        if self.priced_calls:  # no dollar figure before any priced call (e.g. Groq, Ollama: tokens only)
             s += f" | ${self.dollars:.4f}" + ("" if self.priced else " (partial: some models unpriced)")
         return s

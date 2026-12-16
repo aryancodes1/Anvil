@@ -19,6 +19,7 @@ from .prompts import build_system_prompt
 from .providers import PROVIDERS, ProviderError, make_provider
 from .session import Session
 from .tools import ToolContext, default_registry
+from .tools.base import ToolError
 from .verify import configured_checks, run_checks, summarize, all_passed
 
 HELP = """Commands:
@@ -143,12 +144,22 @@ class App:
     def write_text(self, text: str) -> None:
         self.out.write(text)
         self.out.flush()
+        if text:
+            self._line_open = not text.endswith("\n")
+
+    def _end_line(self) -> None:
+        """Start notices and tool lines on a fresh line after streamed model text."""
+        if getattr(self, "_line_open", False):
+            self.out.write("\n")
+            self._line_open = False
 
     def notice(self, text: str) -> None:
+        self._end_line()
         self.out.write(color(f"· {text}\n", "2", self.use_color))
         self.out.flush()
 
     def on_event(self, ev: Event) -> None:
+        self._end_line()
         if ev.kind == "tool_start":
             tool = self.registry.tools.get(ev.data["name"])
             label = tool.summary(ev.data["args"]) if tool else json.dumps(ev.data["args"])[:100]
@@ -229,8 +240,11 @@ class App:
                 self.out.write(summarize(results) + "\n")
                 self.notice("all checks passed" if all_passed(results) else "checks failed")
         elif cmd == "/undo":
-            path = self.ctx.file_state.undo()
-            self.notice(f"restored {path}" if path else "nothing to undo")
+            try:
+                path = self.ctx.file_state.undo()
+                self.notice(f"restored {path}" if path else "nothing to undo")
+            except ToolError as e:
+                self.notice(str(e))
         elif cmd == "/compact":
             if len(self.agent.messages) > 2:
                 self.agent.compact()
@@ -241,6 +255,8 @@ class App:
             self.notice(str(self.index.refresh()))
         elif cmd == "/clear":
             self.args.resume = None
+            self.ctx.plan = []
+            self.ctx.learned_checks = []
             self.agent = self.new_agent()
             self.notice("new conversation")
         else:
@@ -248,22 +264,26 @@ class App:
         return True
 
     def run_task(self, text: str) -> str:
+        self.failed = False
         try:
             result = self.agent.run(text)
         except KeyboardInterrupt:
+            self.failed = True
             self.notice("interrupted")
             return ""
         except ProviderError as e:
+            self.failed = True
             self.notice(f"provider error: {e}")
             return ""
         except Exception as e:  # network/API errors: keep the session alive
+            self.failed = True
             msg = f"error: {type(e).__name__}: {e}"
             if "auth" in str(e).lower() or "api key" in str(e).lower():
                 env = getattr(self.provider, "env_key", "the provider's API key")
                 msg += f"\n  hint: set {env} (or switch provider with -m / /model)"
             self.notice(msg)
             return ""
-        self.out.write("\n")
+        self._end_line()
         return result
 
     def repl(self) -> int:
@@ -332,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.prompt:
         app.run_task(args.prompt)
         app.notice(app.cost.report())
-        return 0
+        return 1 if app.failed else 0  # scripts and CI can tell a failed task
     return app.repl()
 
 

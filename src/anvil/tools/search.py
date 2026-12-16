@@ -15,10 +15,24 @@ from .base import Tool, ToolContext, ToolError, ToolResult
 MAX_LINE = 300
 
 
+def _glob_variants(pattern: str) -> set[str]:
+    """`**/` matches zero or more folders: every way of dropping `**/` segments from the pattern."""
+    out, todo = {pattern}, [pattern]
+    while todo:
+        p = todo.pop()
+        start = 0
+        while (i := p.find("**/", start)) != -1:
+            if i == 0 or p[i - 1] == "/":
+                v = p[:i] + p[i + 3:]
+                if v not in out:
+                    out.add(v)
+                    todo.append(v)
+            start = i + 1
+    return out
+
+
 def _glob_match(rel: str, pattern: str) -> bool:
-    if fnmatch.fnmatch(rel, pattern):
-        return True
-    if pattern.startswith("**/") and fnmatch.fnmatch(rel, pattern[3:]):
+    if any(fnmatch.fnmatch(rel, v) for v in _glob_variants(pattern)):
         return True
     if "/" not in pattern and fnmatch.fnmatch(Path(rel).name, pattern):
         return True
@@ -32,11 +46,14 @@ def python_grep(root: Path, base: Path, regex: re.Pattern[str], glob: str | None
     total = 0
     if base.is_file():
         candidates = [str(base.relative_to(root)) if base.is_relative_to(root) else str(base)]
-    else:
+    elif base.is_relative_to(root):
         prefix = "" if base == root else str(base.relative_to(root)) + "/"
         candidates = [f for f in list_files(root) if f.startswith(prefix)]
+    else:  # a folder outside the project (reads may go anywhere): report absolute paths
+        candidates = [str(base / f) for f in list_files(base)]
     for rel in candidates:
-        if glob and not _glob_match(rel, glob):
+        shown = str(Path(rel).relative_to(base)) if Path(rel).is_absolute() and base.is_dir() else rel
+        if glob and not _glob_match(shown, glob):
             continue
         p = root / rel if not Path(rel).is_absolute() else Path(rel)
         try:

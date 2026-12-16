@@ -54,3 +54,13 @@ def test_prompt_includes_env_overview_and_instructions(tmp_path):
 def test_instructions_are_capped(tmp_path):
     (tmp_path / "AGENTS.md").write_text("x" * 50_000)
     assert project_instructions(tmp_path).endswith("[... truncated]")
+
+
+def test_cost_has_no_dollar_figure_before_a_priced_call():
+    # BUGS.md #20
+    c = CostTracker({"m": (1.0, 2.0, 0.1, 1.25)})
+    assert "$" not in c.report()
+    c.record("unknown", Usage(5, 5))
+    assert "$" not in c.report()
+    c.record("m", Usage(1_000_000, 0))
+    assert "$1.0000" in c.report() and "partial" in c.report()

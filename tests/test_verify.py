@@ -4,7 +4,7 @@ import pytest
 
 from anvil.messages import ToolCall
 from anvil.tools import default_registry
-from anvil.tools.base import ToolError
+from anvil.tools.base import ToolContext, ToolError
 from anvil.tools.bash import WRITES_FILES
 from anvil.tools.workflow import UpdatePlan, Verify
 from anvil.verify import Check, all_passed, configured_checks, detect_checks, run_check, summarize
@@ -101,10 +101,23 @@ def test_verify_tool_runs_and_learns_commands(ctx):
     assert [c.command for c in ctx.learned_checks] == ["echo all good"]  # failing commands are not learned
 
 
-def test_config_checks_win(ctx):
+def test_config_checks_come_first_and_learned_checks_are_added(ctx):
     ctx.config_checks = [Check("lint", "echo lint")]
-    ctx.learned_checks = [Check("x", "echo x")]
-    assert [c.command for c in ctx.checks()] == ["echo lint"]
+    ctx.learned_checks = [Check("x", "echo x"), Check("lint", "echo lint")]
+    assert [c.command for c in ctx.checks()] == ["echo lint", "echo x"]
+
+
+def test_verify_commands_cannot_replace_failing_project_tests(tmp_path):
+    # BUGS.md #3: verify(["true"]) used to pass the gate while the real tests failed
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").write_text("def test_a():\n    assert 1 == 2\n")
+    c = ToolContext(root=tmp_path)
+    project = [ch.command for ch in c.checks()]
+    assert project
+    res = Verify().run({"commands": ["true"]}, c)
+    assert res.is_error and "CHECKS FAILED" in res.content
+    assert not c.is_verified
+    assert [ch.command for ch in c.checks()][:len(project)] == project
 
 
 def test_changes_invalidate_verification(ctx):

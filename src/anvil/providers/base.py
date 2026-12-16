@@ -19,6 +19,15 @@ class ProviderError(RuntimeError):
     pass
 
 
+class ContextTooLarge(ProviderError):
+    """One request is bigger than the provider accepts (e.g. Groq 413 'Request too large' over the
+    per-minute token limit). `limit` is the token limit the error named, when it named one."""
+
+    def __init__(self, message: str, limit: int | None = None) -> None:
+        super().__init__(message)
+        self.limit = limit
+
+
 def get(obj: Any, key: str, default: Any = None) -> Any:
     """Read a field from an SDK object or a plain dict."""
     if obj is None:

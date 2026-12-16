@@ -54,10 +54,19 @@ class FileState:
         self.changes += 1
 
     def undo(self) -> str | None:
-        """Restore the most recent change. Returns the path restored, or None."""
+        """Restore the most recent change. Returns the path restored, or None.
+        Refuses (ToolError) when the file was changed after the agent's edit, e.g. by the user, so
+        undo never throws away work the agent did not do."""
         if not self.checkpoints:
             return None
-        path, previous = self.checkpoints.pop()
+        path, previous = self.checkpoints[-1]
+        p = Path(path)
+        if p.is_file():
+            current = p.read_text(encoding="utf-8", errors="surrogateescape")
+            if not self.is_fresh(p, current):
+                raise ToolError(f"{path} changed after the agent's edit; not undoing it (that would lose "
+                                "the later changes). Edit it by hand instead.")
+        self.checkpoints.pop()
         self.changes += 1
         p = Path(path)
         if previous is None:
@@ -91,14 +100,19 @@ class ToolContext:
         if self.state_dir is None:
             self.state_dir = self.root / ".anvil"
 
-    def checks(self) -> list:
-        """The deterministic checks for this project (config, then learned, then detected)."""
+    def project_checks(self) -> list:
+        """The project's own checks: from config if set, else detected."""
         from ..verify import detect_checks
         if self.config_checks:
             return list(self.config_checks)
-        if self.learned_checks:
-            return list(self.learned_checks)
         return detect_checks(self.root)
+
+    def checks(self) -> list:
+        """Every check the gate runs: the project's own checks, plus any the model added with verify.
+        Learned checks are added, never substituted, so `verify(["true"])` cannot hide failing tests."""
+        checks = self.project_checks()
+        known = {c.command for c in checks}
+        return checks + [c for c in self.learned_checks if c.command not in known]
 
     def remember_checks(self, checks: list) -> None:
         known = {c.command for c in self.learned_checks}

@@ -6,10 +6,10 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .context import COMPACT_PROMPT, ContextManager, render_transcript
+from .context import CHARS_PER_TOKEN, COMPACT_PROMPT, ContextManager, render_transcript
 from .cost import CostTracker
 from .messages import STOP_MAX, STOP_REFUSAL, Message, ToolCall
-from .providers.base import Provider
+from .providers.base import ContextTooLarge, Provider, ProviderError
 from .session import Session
 from .tools.base import ToolContext, ToolRegistry, ToolResult
 from .verify import all_passed, is_test_path, run_checks, summarize, test_integrity
@@ -51,6 +51,7 @@ class Agent:
         self.last_prompt_tokens = 0
         self._recent_calls: list[str] = []
         self.verify_rounds = verify_rounds  # 0 turns the verification gate off
+        self.stop_requested = False  # set from another thread (UI Stop button) to end the turn early
         self.provider.on_notice = lambda text: self._emit("notice", text=text)
         self.turn: dict[str, Any] = {}
 
@@ -104,9 +105,9 @@ class Agent:
         if self.session:
             self.session.append(message)
 
-    def compact(self) -> None:
+    def compact(self, max_chars: int = 400_000) -> None:
         """Summarize the session and continue from the summary in a fresh conversation."""
-        transcript = render_transcript(self.messages)
+        transcript = render_transcript(self.messages, max_chars=max_chars)
         request = [Message("user", f"{COMPACT_PROMPT}\n\n<session>\n{transcript}\n</session>")]
         saved = self.provider.on_text
         self.provider.on_text = None
@@ -147,9 +148,14 @@ class Agent:
         self.turn["test_warnings"] = self._test_warnings()
         for rel, warnings in self.turn["test_warnings"].items():
             self._emit("notice", text=f"Check {rel}: " + "; ".join(warnings))
+        if self.turn.get("shell_writes"):
+            self._emit("notice", text="Shell commands this turn may have changed files; those changes are not "
+                                      "tracked by Keep/Undo or /undo (check them with git diff).")
         if self.ctx.file_state.changes != self.turn["changes_at"] and self.turn["verified"] is None:
             self.turn["verified"] = self.ctx.is_verified if self.verify_rounds else None
-        self._emit("summary", changed=changed, verified=self.turn["verified"], plan=list(self.ctx.plan),
+        # only a plan this turn set or updated: an earlier turn's plan is not re-shown as this one's
+        plan = list(self.ctx.plan) if self.turn.get("plan_updated") else []
+        self._emit("summary", changed=changed, verified=self.turn["verified"], plan=plan,
                    test_warnings=self.turn["test_warnings"])
 
     def _call_key(self, call: ToolCall) -> str:
@@ -160,8 +166,14 @@ class Agent:
         self._recent_calls.append(key)
         self._recent_calls = self._recent_calls[-10:]
         self._emit("tool_start", name=call.name, args=call.arguments)
+        changes_before = self.ctx.file_state.changes
+        checkpoints_before = len(self.ctx.file_state.checkpoints)
         result = self.registry.execute(call, self.ctx)
+        if (call.name == "bash" and self.ctx.file_state.changes != changes_before
+                and len(self.ctx.file_state.checkpoints) == checkpoints_before):
+            self.turn["shell_writes"] = True  # a writing shell command: not covered by edit tracking
         if call.name == "update_plan" and not result.is_error:
+            self.turn["plan_updated"] = True
             self._emit("plan", steps=list(self.ctx.plan))
         if call.name == "verify" and self.ctx.last_verification:
             self._emit("verify", passed=not result.is_error, auto=False,
@@ -187,17 +199,46 @@ class Agent:
                 if tc.id not in answered:
                     self._add(Message("tool", reason, tool_call_id=tc.id, is_error=True))
 
+    def _complete(self) -> Any:
+        """One model call. If the request is too large for the provider (Groq 413 over the per-minute
+        token limit), compact the session to fit under the limit and try once more."""
+        try:
+            return self.provider.complete(self.system_prompt, self.messages, self.registry.specs())
+        except ContextTooLarge as e:
+            if len(self.messages) <= 2:
+                raise ProviderError(f"{e}. This single request is too big; shorten it or switch model.") from e
+            budget = e.limit or self.context.compact_at_tokens // 2
+            # keep later prompts well under the limit, and make the summary request itself fit
+            self.context.compact_at_tokens = min(self.context.compact_at_tokens, int(budget * 0.6))
+            self._emit("notice", text=f"{e}; compacting the session and retrying "
+                                      f"(compacting from now on at {self.context.compact_at_tokens} tokens)")
+            self.compact(max_chars=max(int(budget * 0.5) * CHARS_PER_TOKEN, 4000))
+            return self.provider.complete(self.system_prompt, self.messages, self.registry.specs())
+
+    def stop(self) -> None:
+        """Ask a running turn to end at the next safe point (before the next model or tool call)."""
+        self.stop_requested = True
+
+    def _stopped(self) -> str:
+        self._close_pending("not run: the user stopped the turn")
+        self._emit("notice", text="Stopped by the user.")
+        self._finish()
+        return "[stopped by the user]"
+
     def run(self, user_text: str) -> str:
         """Run one user request to completion. Returns the final assistant text."""
+        self.stop_requested = False
         self.provider.on_notice = lambda text: self._emit("notice", text=text)
         self._add(Message("user", user_text))
         self.turn = {"changes_at": self.ctx.file_state.changes, "checkpoints_at": len(self.ctx.file_state.checkpoints),
-                     "rounds": 0, "verified": None}
+                     "rounds": 0, "verified": None, "plan_updated": False}
         try:
             for _ in range(self.max_steps):
+                if self.stop_requested:
+                    return self._stopped()
                 if self.context.should_compact(self.messages, self.last_prompt_tokens):
                     self.compact()
-                resp = self.provider.complete(self.system_prompt, self.messages, self.registry.specs())
+                resp = self._complete()
                 self.cost.record(self.provider.model, resp.usage)
                 self.last_prompt_tokens = resp.usage.context_tokens
                 self._add(resp.message)
@@ -220,6 +261,8 @@ class Agent:
                     return resp.message.content
 
                 for call in resp.message.tool_calls:
+                    if self.stop_requested:
+                        return self._stopped()
                     result = self._run_tool(call)
                     self._add(Message("tool", result.content, tool_call_id=call.id, is_error=result.is_error))
             self._emit("notice", text=f"Stopped after {self.max_steps} steps.")

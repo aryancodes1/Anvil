@@ -87,3 +87,53 @@ def test_main_version(capsys):
     except SystemExit as e:
         assert e.code == 0
     assert "anvil" in capsys.readouterr().out
+
+
+def test_notices_start_on_a_new_line_after_streamed_text(tmp_path):
+    # BUGS.md #18
+    class Streaming(FakeProvider):
+        def complete(self, system, messages, tools):
+            if len(messages) == 1:
+                self.on_text("Editing.")
+                return call("write_file", {"path": "calc.py", "content": "x = 1\n"}, text="Editing.")
+            self.on_text("All tests now pass.")
+            return reply("All tests now pass.")
+
+    args = build_parser().parse_args(["-C", str(tmp_path), "--no-color", "--mode", "auto"])
+    out = io.StringIO()
+    p = Streaming()
+    app = App(args, out=out, input_fn=lambda prompt: "", provider_factory=lambda spec, **kw: (setattr(p, "on_text", kw.get("on_text")), p)[1])
+    app.agent.verify_rounds = 0
+    app.run_task("fix it")
+    text = out.getvalue()
+    assert "All tests now pass.\n· changed: calc.py" in text and "pass.·" not in text
+
+
+def test_one_shot_exits_non_zero_on_error(tmp_path, monkeypatch):
+    # BUGS.md #19
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr("anvil.cli.load_env", lambda root: None)
+    assert main(["-C", str(tmp_path), "--no-color", "-m", "openai", "-p", "hi"]) == 1
+
+
+def test_clear_resets_plan_and_learned_checks(tmp_path):
+    # BUGS.md #21
+    from anvil.verify import Check
+    app, _, _ = make_app(tmp_path, [])
+    app.ctx.plan = [{"title": "old", "status": "done"}]
+    app.ctx.learned_checks = [Check("true", "true")]
+    app.command("/clear")
+    assert app.ctx.plan == [] and app.ctx.learned_checks == []
+
+
+def test_undo_refuses_after_a_later_edit(tmp_path):
+    # BUGS.md #12
+    (tmp_path / "f.txt").write_text("v1\n")
+    script = [call("read_file", {"path": "f.txt"}, id="r"),
+              call("edit_file", {"path": "f.txt", "old_string": "v1", "new_string": "v2"}, id="e"), reply("ok")]
+    app, _, out = make_app(tmp_path, script, ["--mode", "auto"])
+    app.agent.verify_rounds = 0
+    app.run_task("edit")
+    (tmp_path / "f.txt").write_text("user work\n")
+    app.command("/undo")
+    assert (tmp_path / "f.txt").read_text() == "user work\n" and "changed after" in out.getvalue()

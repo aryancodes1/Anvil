@@ -77,3 +77,15 @@ def test_walker_stops_at_limit(tmp_path):
         for j in range(3):
             (tmp_path / f"d{i}" / f"f{j}.txt").write_text("x")
     assert len(_walk_files(tmp_path, limit=4)) < 15
+
+
+def test_grep_outside_project_and_globstar_matches_zero_dirs(repo, tmp_path_factory):
+    # BUGS.md #23
+    other = tmp_path_factory.mktemp("other")
+    (other / "note.txt").write_text("hello there\n")
+    res = Grep().run({"pattern": "hello", "path": str(other)}, repo)
+    assert "note.txt:1: hello there" in res.content
+    (repo.root / "src").mkdir(exist_ok=True)
+    (repo.root / "src" / "x.py").write_text("hello = 1\n")
+    assert "src/x.py" in Glob().run({"pattern": "src/**/*.py"}, repo).content
+    assert "src/x.py" in Grep().run({"pattern": "hello", "glob": "src/**/*.py"}, repo).content

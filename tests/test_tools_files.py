@@ -133,3 +133,10 @@ def test_registry_truncates_and_spills(ctx):
     r = default_registry().execute(ToolCall("1", "read_file", {"path": "big.txt", "limit": 500}), ctx)
     assert "chars omitted" in r.content and "full output saved to" in r.content
     assert list((ctx.state_dir / "spill").iterdir())
+
+
+def test_fuzzy_edit_does_not_add_a_blank_line():
+    # BUGS.md #10
+    assert apply_edit("a\nb  \nc\n", "b\n", "B\n")[0] == "a\nB\nc\n"
+    assert apply_edit("def f():\n    x = 1\n    y = 2\n", "x = 1  \ny = 2\n", "x = 10\ny = 20\n")[0] == \
+        "def f():\n    x = 10\n    y = 20\n"

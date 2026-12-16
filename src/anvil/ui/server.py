@@ -19,6 +19,7 @@ API
   POST /api/mode              {mode}
   POST /api/fs {op: create|rename|delete|duplicate|reveal, path, to?, dir?}
   POST /api/review {path, action: keep|undo} | /api/undo | /api/clear
+  POST /api/stop              end the running agent turn (also answers open permission requests "no")
   GET  /api/reviews  pending agent edits with their original content
 """
 from __future__ import annotations
@@ -32,6 +33,7 @@ import subprocess
 import sys
 import threading
 import uuid
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -53,6 +55,7 @@ from ..verify import all_passed, configured_checks, is_test_path, run_checks
 STATIC = Path(__file__).parent / "static"
 MAX_EDITOR_BYTES = 5_000_000
 PERMISSION_TIMEOUT = 600
+HEARTBEAT = 5  # seconds between SSE keep-alive comments; a failed write means the page went away
 
 
 def load_config(root: Path) -> dict[str, Any]:
@@ -87,6 +90,9 @@ class UIState:
         self.root = root.expanduser().resolve()
         self.ctx = ToolContext(root=self.root, permissions=self.permissions,
                                config_checks=configured_checks(self.root, load_config(self.root)))
+        # the terminal panel has its own working directory; it shares the file memory, so shell
+        # changes there still invalidate the agent's reads
+        self.term_ctx = ToolContext(root=self.root, file_state=self.ctx.file_state, state_dir=self.ctx.state_dir)
         self.index = RepoIndex(self.root, self.ctx.state_dir / "index.json")
         self.agent = self._new_agent()
 
@@ -95,10 +101,16 @@ class UIState:
         target = Path(path).expanduser().resolve()
         if not target.is_dir():
             raise ToolError(f"not a folder: {path}")
-        if not self.busy.acquire(blocking=False):
-            raise ToolError("wait for the agent to finish before opening another folder")
-        try:
+        with self.idle("opening another folder"):
             self._set_root(target)
+
+    @contextmanager
+    def idle(self, what: str):
+        """Hold the agent lock for a state change, refusing while a turn runs."""
+        if not self.busy.acquire(blocking=False):
+            raise ToolError(f"wait for the agent to finish (or press Stop) before {what}")
+        try:
+            yield
         finally:
             self.busy.release()
 
@@ -180,6 +192,34 @@ class UIState:
         return [self._review_entry(p) for p in self.reviews]
 
     def review(self, rel: str, action: str) -> dict[str, Any]:
+        with self.idle("reviewing changes"):
+            return self._review(rel, action)
+
+    def undo_last(self) -> dict[str, Any]:
+        """The Agent panel's Undo: revert the agent's most recent change and tell it on the next turn."""
+        with self.idle("undoing"):
+            fs = self.ctx.file_state
+            restored = fs.undo()
+            if restored:
+                if not any(c[0] == restored for c in fs.checkpoints):
+                    self.reviews.pop(restored, None)
+                fs.forget(Path(restored))  # the agent must re-read it before editing again
+                rel = str(Path(restored).relative_to(self.root)) if Path(restored).is_relative_to(self.root) else restored
+                if rel not in self.review_notes:
+                    self.review_notes.append(rel)
+            self._ckpt_seen = len(fs.checkpoints)
+            return {"restored": restored}
+
+    def stop(self) -> bool:
+        """Stop the running turn: answer open permission requests "no" and end before the next step."""
+        running = self.busy.locked()
+        self.agent.stop()
+        for waiter in list(self.pending.values()):
+            waiter["answer"] = "no"
+            waiter["event"].set()
+        return running
+
+    def _review(self, rel: str, action: str) -> dict[str, Any]:
         """Keep or undo the agent's changes to one file (all of them since the last Keep)."""
         path = str(self.ctx.resolve(rel))
         if path not in self.reviews:
@@ -273,8 +313,10 @@ class UIState:
     def save(self, rel: str, content: str) -> None:
         p = self.ctx.resolve(rel, for_write=True)
         write_text(p, content)
-        if self.ctx.file_state.was_read(p):
-            self.ctx.file_state.mark(p, content)  # the user's save is the new truth for the agent
+        # the agent has not seen the user's version: it must read the file again before editing it,
+        # and a passing verification no longer covers the code
+        self.ctx.file_state.forget(p)
+        self.ctx.file_state.changes += 1
 
     # ---- Explorer file operations (always inside the workspace) ----
     def _ws_path(self, rel: str, *, allow_root: bool = False) -> Path:
@@ -393,9 +435,12 @@ class UIState:
         # The terminal is the user's own hand on the shell: no permission prompt, deny list still applies.
         from ..permissions import is_denied
         if is_denied(command):
-            return {"output": "refused: command matches the deny list", "error": True, "cwd": str(self.ctx.cwd)}
-        res = self.registry.tools["bash"].run({"command": command}, self.ctx)
-        return {"output": res.content, "error": res.is_error, "cwd": str(self.ctx.cwd)}
+            return {"output": "refused: command matches the deny list", "error": True, "cwd": str(self.term_ctx.cwd)}
+        try:
+            res = self.registry.tools["bash"].run({"command": command}, self.term_ctx)
+        except ToolError as e:
+            return {"output": str(e), "error": True, "cwd": str(self.term_ctx.cwd)}
+        return {"output": res.content, "error": res.is_error, "cwd": str(self.term_ctx.cwd)}
 
     def verify_now(self) -> dict[str, Any]:
         """The Verify button: run the project's checks outside any agent turn."""
@@ -416,14 +461,27 @@ class UIState:
                 "verified": self.ctx.is_verified if self.ctx.file_state.changes else None,
                 "root": str(self.root), "name": self.root.name, "model": self.provider.label,
                 "mode": self.permissions.mode, "modes": list(MODES), "providers": list(PROVIDERS), "local_models": list_models(),
-                "cost": self.cost.report(), "busy": self.busy.locked()}
+                "cost": self.cost.report(), "busy": self.busy.locked(), "branch": self.branch()}
+
+    def branch(self) -> str | None:
+        """The workspace's current git branch, or None outside a repository."""
+        try:
+            r = subprocess.run(["git", "symbolic-ref", "--short", "HEAD"], cwd=self.root,
+                               capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout.strip() or None if r.returncode == 0 else None
 
     def set_model(self, spec: str) -> None:
-        self.provider = self._provider(spec)
-        self.agent.provider = self.provider
+        with self.idle("switching model"):
+            self.provider = self._provider(spec)
+            self.agent.provider = self.provider
 
     def clear(self) -> None:
-        self.agent = self._new_agent()
+        with self.idle("starting a new conversation"):
+            self.ctx.plan = []
+            self.ctx.learned_checks = []
+            self.agent = self._new_agent()
 
 
 def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
@@ -443,11 +501,17 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
-        def _body(self) -> dict[str, Any]:
-            n = int(self.headers.get("Content-Length") or 0)
-            if not n:
-                return {}
-            return json.loads(self.rfile.read(n) or b"{}")
+        def _body(self) -> dict[str, Any] | None:
+            """The JSON object sent, or None after answering 400 for a body that is not one."""
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                data = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            except (ValueError, UnicodeDecodeError):
+                data = None
+            if not isinstance(data, dict):
+                self._json(400, {"error": "invalid JSON body: send a JSON object"})
+                return None
+            return data
 
         def _local_host(self) -> bool:
             """Refuse requests whose Host is not localhost (blocks DNS-rebinding attacks)."""
@@ -504,6 +568,8 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
             if urlparse(self.path).path != "/api/file":
                 return self._json(404, {"error": "not found"})
             data = self._body()
+            if data is None:
+                return
             try:
                 state.save(data.get("path", ""), data.get("content", ""))
             except ToolError as e:
@@ -515,6 +581,8 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                 return
             path = urlparse(self.path).path
             data = self._body()
+            if data is None:
+                return
             try:
                 if path == "/api/chat":
                     return self._stream_chat(data.get("text", ""))
@@ -535,33 +603,35 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._json(200, state.info())
                 if path == "/api/verify":
                     return self._json(200, state.verify_now())
+                if path == "/api/stop":
+                    return self._json(200, {"stopped": state.stop()})
+                if path == "/api/fs" and data.get("op") == "reveal":
+                    return self._json(200, state.reveal(data.get("path", "")))
                 if path == "/api/fs":
-                    op = data.get("op")
-                    if op == "create":
-                        return self._json(200, state.create(data.get("path", ""), bool(data.get("dir"))))
-                    if op == "rename":
-                        return self._json(200, state.rename(data.get("path", ""), data.get("to", "")))
-                    if op == "delete":
-                        return self._json(200, state.delete(data.get("path", "")))
-                    if op == "duplicate":
-                        return self._json(200, state.duplicate(data.get("path", "")))
-                    if op == "reveal":
-                        return self._json(200, state.reveal(data.get("path", "")))
-                    return self._json(400, {"error": "op must be create, rename, delete, duplicate or reveal"})
+                    with state.idle("changing files"):
+                        return self._fs(data)
                 if path == "/api/review":
                     return self._json(200, state.review(data.get("path", ""), data.get("action", "")))
                 if path == "/api/undo":
-                    restored = state.ctx.file_state.undo()
-                    if restored and not any(c[0] == restored for c in state.ctx.file_state.checkpoints):
-                        state.reviews.pop(restored, None)
-                    state._ckpt_seen = len(state.ctx.file_state.checkpoints)
-                    return self._json(200, {"restored": restored})
+                    return self._json(200, state.undo_last())
                 if path == "/api/clear":
                     state.clear()
                     return self._json(200, {"ok": True})
             except (ToolError, ProviderError, OSError) as e:
                 return self._json(400, {"error": str(e)})
             self._json(404, {"error": "not found"})
+
+        def _fs(self, data: dict[str, Any]) -> None:
+            op = data.get("op")
+            if op == "create":
+                return self._json(200, state.create(data.get("path", ""), bool(data.get("dir"))))
+            if op == "rename":
+                return self._json(200, state.rename(data.get("path", ""), data.get("to", "")))
+            if op == "delete":
+                return self._json(200, state.delete(data.get("path", "")))
+            if op == "duplicate":
+                return self._json(200, state.duplicate(data.get("path", "")))
+            return self._json(400, {"error": "op must be create, rename, delete, duplicate or reveal"})
 
         def _stream_chat(self, text: str) -> None:
             if not text.strip():
@@ -575,14 +645,23 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             while True:
-                ev = q.get()
+                try:
+                    ev = q.get(timeout=HEARTBEAT)
+                except queue.Empty:
+                    ev = "ping"
                 if ev is None:
                     break
                 try:
-                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode())
+                    if ev == "ping":
+                        self.wfile.write(b": ping\n\n")  # SSE comment: finds a closed page within HEARTBEAT s
+                    else:
+                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode())
                     self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
-                    break  # browser went away; the agent finishes on its own
+                except OSError:
+                    # the page went away (reload, closed tab, aborted fetch): nobody can answer a
+                    # permission card or watch the turn, so stop it instead of blocking for minutes
+                    state.stop()
+                    break
 
     return Handler
 

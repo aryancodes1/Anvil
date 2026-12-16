@@ -291,3 +291,107 @@ def test_bad_generation_variants():
     assert is_bad_generation(E("Failed to parse tool call arguments as JSON"))
     assert is_bad_generation(E("Parsing failed. The model generated output that could not be parsed."))
     assert not is_bad_generation(E("context_length_exceeded"))
+
+
+# ---- BUGS.md #4, #5, #6, #22, #24, #25 ----
+
+def test_streamed_bad_generation_without_status_is_resampled():
+    from anvil.providers.openai_provider import is_bad_generation
+
+    class StreamErr(Exception):  # openai.APIError raised mid-stream: no status_code
+        body = {"code": "tool_use_failed"}
+    assert is_bad_generation(StreamErr("Failed to parse tool call arguments as JSON"))
+    calls = {"n": 0}
+
+    def create(**kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise StreamErr("Failed to parse tool call arguments as JSON")
+        return iter([chunk("fine", finish="stop")])
+
+    client = FakeClient([])
+    client.chat.completions.create = create
+    assert OpenAIProvider(client=client).complete("s", [], []).message.content == "fine"
+
+    class Unauthorized(Exception):
+        status_code = 401
+    assert not is_bad_generation(Unauthorized("tool_use_failed"))
+
+
+def test_max_tokens_over_model_limit_is_lowered_and_retried():
+    class Bad(Exception):
+        status_code = 400
+    seen = []
+
+    def create(**kw):
+        seen.append(kw["max_completion_tokens"])
+        if kw["max_completion_tokens"] > 16384:
+            raise Bad("Error code: 400 - max_completion_tokens must be less than or equal to `16384`, "
+                      "the maximum value for max_completion_tokens is less than the context_window for this model")
+        return iter([chunk("hi", finish="stop")])
+
+    client = FakeClient([])
+    client.chat.completions.create = create
+    p = GroqProvider(client=client, model="qwen/qwen3.8-27b")
+    p.sleep = lambda s: None
+    assert p.complete("s", [], []).message.content == "hi"
+    assert seen == [32000, 16384]
+    p2 = GroqProvider(client=client, model="qwen/qwen3.8-27b")  # learned: the next instance asks for 16384 at once
+    p2.sleep = lambda s: None
+    p2.complete("s", [], [])
+    assert seen[-1] == 16384 and len(seen) == 3
+
+
+def test_request_too_large_raises_context_too_large():
+    from anvil.providers.base import ContextTooLarge
+
+    class TooBig(Exception):
+        status_code = 413
+    client = FakeClient([])
+    client.chat.completions.create = lambda **kw: (_ for _ in ()).throw(TooBig(
+        "Error code: 413 - Request too large for model `openai/gpt-oss-120b` on tokens per minute (TPM): "
+        "Limit 8000, Requested 40211, please reduce your message size and try again."))
+    with pytest.raises(ContextTooLarge) as info:
+        OpenAIProvider(client=client).complete("s", [], [])
+    assert info.value.limit == 8000 and "8000" in str(info.value)
+
+
+def test_groq_spacing_survives_a_model_switch():
+    now = [100.0]
+    client = FakeClient([[chunk("a", finish="stop")], [chunk("b", finish="stop")]])
+    sleeps = []
+
+    def mk(model):
+        p = GroqProvider(client=client, model=model)
+        p.clock = lambda: now[0]
+        p.sleep = lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s))
+        return p
+    mk("openai/gpt-oss-120b").complete("s", [], [])
+    now[0] += 0.1
+    mk("openai/gpt-oss-20b").complete("s", [], [])  # a new instance after /model still waits
+    assert sleeps == [pytest.approx(0.4)]
+
+
+def test_retry_after_mid_stream_failure_says_text_is_discarded():
+    class Down(Exception):
+        status_code = 503
+
+    def failing_stream():
+        yield chunk("partial ")
+        raise Down("server dropped")
+    streams = [failing_stream(), iter([chunk("full answer", finish="stop")])]
+    client = FakeClient([])
+    client.chat.completions.create = lambda **kw: streams.pop(0)
+    p = OpenAIProvider(client=client)
+    p.sleep = lambda s: None
+    notes = []
+    p.on_notice = notes.append
+    assert p.complete("s", [], []).message.content == "full answer"
+    assert "discarded" in notes[0]
+
+
+def test_retry_after_http_date():
+    from email.utils import formatdate
+    import time as _t
+    d = retry_delay({"retry-after": formatdate(_t.time() + 30, usegmt=True)}, 0)
+    assert 25 <= d <= 31

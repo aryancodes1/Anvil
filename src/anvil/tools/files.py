@@ -179,8 +179,14 @@ def apply_edit(text: str, old: str, new: str, replace_all: bool = False) -> tupl
         n = len([l for l in old_lines])
         while n > 0 and not old_lines[n - 1].strip():
             n -= 1
-        new_block = _reindent(new, old_lines[0], text_lines[i])
-        result = "\n".join(text_lines[:i] + new_block.split("\n") + text_lines[i + n:])
+        new_lines = _reindent(new, old_lines[0], text_lines[i]).split("\n")
+        # the matched span excludes old_string's trailing blank lines; drop new_string's the same way,
+        # or a trailing "\n" on both would add an empty line
+        trailing_old = len(old_lines) - n
+        for _ in range(trailing_old):
+            if len(new_lines) > 1 and not new_lines[-1].strip():
+                new_lines.pop()
+        result = "\n".join(text_lines[:i] + new_lines + text_lines[i + n:])
         return result, "replaced 1 occurrence (matched ignoring whitespace differences)"
     if len(matches) > 1:
         raise ToolError(f"old_string matches {len(matches)} places when whitespace is ignored "

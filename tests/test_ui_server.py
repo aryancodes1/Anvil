@@ -352,3 +352,141 @@ def test_explorer_reveal(ui, monkeypatch):
     assert launched and str(state.root / "src" / "main.py") in launched[0] or str(state.root / "src") in launched[0]
     assert fs(base, state, op="reveal", path="")[0] == 200  # the workspace root
     assert fs(base, state, op="reveal", path="missing")[0] == 400
+
+
+# ---- BUGS.md #7, #8, #11, #12, #13, #14, #15 ----
+
+def test_user_save_makes_agent_reread_before_writing(ui):
+    state, provider, base = ui
+    (state.root / "f.txt").write_text("v1\n")
+    state.permissions.mode = "auto"
+    provider.script = [call("read_file", {"path": "f.txt"}), reply("read")]
+    req(base, "/api/chat", state, "POST", {"text": "read f"})
+    state.ctx.verified_changes = state.ctx.file_state.changes
+    assert req(base, "/api/file", state, "PUT", {"path": "f.txt", "content": "user work\n"})[0] == 200
+    assert not state.ctx.is_verified  # the user's change is not covered by the old verification
+    provider.script = [call("write_file", {"path": "f.txt", "content": "agent\n"}), reply("done")]
+    evs = events(req(base, "/api/chat", state, "POST", {"text": "overwrite f"})[1])
+    end = next(e for e in evs if e["type"] == "tool_end")
+    assert end["is_error"] and "has not been read" in end["content"]
+    assert (state.root / "f.txt").read_text() == "user work\n"
+
+
+def test_dropped_stream_answers_permission_no_and_frees_the_agent(ui, monkeypatch):
+    import http.client
+    import anvil.ui.server as server_mod
+    monkeypatch.setattr(server_mod, "HEARTBEAT", 0.05)
+    state, provider, base = ui
+    provider.script = [call("bash", {"command": "touch b.txt"}), reply("should not get here")]
+    host, port = base.split("//")[1].split(":")
+    conn = http.client.HTTPConnection(host, int(port), timeout=5)
+    conn.request("POST", "/api/chat", body=json.dumps({"text": "touch b"}),
+                 headers={"X-Anvil-Token": state.token, "Content-Type": "application/json"})
+    resp = conn.getresponse()
+    for _ in range(200):
+        if state.pending:
+            break
+        time.sleep(0.02)
+    assert state.pending
+    resp.close()
+    conn.close()  # the page reloads
+    for _ in range(200):
+        if not state.busy.locked():
+            break
+        time.sleep(0.02)
+    assert not state.busy.locked() and not state.pending
+    assert not (state.root / "b.txt").exists()
+    provider.script = [reply("hello again")]
+    assert events(req(base, "/api/chat", state, "POST", {"text": "hi"})[1])[-1]["text"] == "hello again"
+
+
+def test_stop_button_ends_a_turn_waiting_for_permission(ui):
+    state, provider, base = ui
+    provider.script = [call("bash", {"command": "touch c.txt"}), reply("not reached")]
+    result = {}
+    t = threading.Thread(target=lambda: result.update(raw=req(base, "/api/chat", state, "POST", {"text": "x"})[1]))
+    t.start()
+    for _ in range(200):
+        if state.pending:
+            break
+        time.sleep(0.02)
+    assert json.loads(req(base, "/api/stop", state, "POST", {})[1])["stopped"] is True
+    t.join(10)
+    evs = events(result["raw"])
+    assert evs[-1]["type"] == "done" and evs[-1]["text"] == "[stopped by the user]"
+    assert not (state.root / "c.txt").exists() and not state.busy.locked()
+
+
+def test_terminal_has_its_own_cwd(ui):
+    state, _, base = ui
+    req(base, "/api/run", state, "POST", {"command": "cd src"})
+    assert state.ctx.cwd == state.root  # the agent's bash still starts at the root
+    r = json.loads(req(base, "/api/run", state, "POST", {"command": "pwd"})[1])
+    assert r["output"].strip().endswith("src")
+
+
+def test_bad_json_body_gets_400(ui):
+    state, _, base = ui
+    for body in (b"{not json", b"[]", b'"x"'):
+        r = urllib.request.Request(base + "/api/fs", data=body, method="POST",
+                                   headers={"X-Anvil-Token": state.token, "Content-Type": "application/json"})
+        with pytest.raises(urllib.error.HTTPError) as info:
+            urllib.request.urlopen(r, timeout=5)
+        assert info.value.code == 400 and "invalid JSON" in info.value.read().decode()
+    r = urllib.request.Request(base + "/api/file", data=b"{bad", method="PUT", headers={"X-Anvil-Token": state.token})
+    with pytest.raises(urllib.error.HTTPError) as info:
+        urllib.request.urlopen(r, timeout=5)
+    assert info.value.code == 400
+
+
+def test_global_undo_tells_the_agent_and_forgets_the_file(ui):
+    state, provider, base = ui
+    (state.root / "a.py").write_text("x = 1\n")
+    provider.script = [call("read_file", {"path": "a.py"}, id="r"),
+                       call("edit_file", {"path": "a.py", "old_string": "x = 1", "new_string": "x = 2"}, id="e"),
+                       reply("edited")]
+    req(base, "/api/chat", state, "POST", {"text": "edit"})
+    assert json.loads(req(base, "/api/undo", state, "POST", {})[1])["restored"].endswith("a.py")
+    assert (state.root / "a.py").read_text() == "x = 1\n"
+    assert not state.ctx.file_state.was_read(state.root / "a.py") and state.review_notes == ["a.py"]
+    provider.script = [reply("ok")]
+    req(base, "/api/chat", state, "POST", {"text": "next"})
+    assert "undid your changes to: a.py" in provider.requests[-1]["messages"][-1].content
+
+
+def test_undo_refuses_to_overwrite_a_later_user_edit(ui):
+    state, provider, base = ui
+    (state.root / "a.py").write_text("v1\n")
+    provider.script = [call("read_file", {"path": "a.py"}, id="r"),
+                       call("edit_file", {"path": "a.py", "old_string": "v1", "new_string": "v2"}, id="e"),
+                       reply("edited")]
+    req(base, "/api/chat", state, "POST", {"text": "edit"})
+    (state.root / "a.py").write_text("user work\n")
+    code, body = req(base, "/api/undo", state, "POST", {})
+    assert code == 400 and "changed after" in body
+    assert (state.root / "a.py").read_text() == "user work\n"
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/api/clear", {}), ("/api/model", {"spec": "groq"}), ("/api/undo", {}),
+    ("/api/review", {"path": "x", "action": "keep"}), ("/api/fs", {"op": "create", "path": "n.txt"}),
+])
+def test_state_changes_refused_while_agent_busy(ui, path, body):
+    state, _, base = ui
+    state.busy.acquire()
+    try:
+        code, raw = req(base, path, state, "POST", body)
+        assert code == 400 and "wait for the agent" in raw
+    finally:
+        state.busy.release()
+    assert not (state.root / "n.txt").exists()
+
+
+def test_clear_resets_plan_and_learned_checks(ui):
+    # BUGS.md #21
+    from anvil.verify import Check
+    state, _, base = ui
+    state.ctx.plan = [{"title": "old", "status": "done"}]
+    state.ctx.learned_checks = [Check("true", "true")]
+    req(base, "/api/clear", state, "POST", {})
+    assert state.ctx.plan == [] and state.ctx.learned_checks == []

@@ -55,3 +55,14 @@ def _no_local_ollama(monkeypatch):
         monkeypatch.setattr(server, "list_models", lambda client=None: [])
     except ImportError:
         pass
+
+
+@pytest.fixture(autouse=True)
+def _fresh_provider_state():
+    """Call spacing and learned token caps are shared across provider instances: reset them per test."""
+    from anvil.providers import openai_provider
+    openai_provider._LAST_CALL.clear()
+    openai_provider._MAX_TOKENS.clear()
+    yield
+    openai_provider._LAST_CALL.clear()
+    openai_provider._MAX_TOKENS.clear()
