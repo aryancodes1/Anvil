@@ -156,3 +156,14 @@ def test_integrity_flags_weakened_tests():
     assert test_integrity(before, None) == ["test file deleted"]
     assert test_integrity(None, "it.only('x', () => expect(1).toBe(1))")[0].startswith("skips")
     assert is_test_path("tests/x.py") and not is_test_path("src/contest.py")
+
+
+def test_update_plan_accepts_loose_shapes_from_small_models(ctx):
+    UpdatePlan().run({"steps": ["Read calc.py", {"step": "Fix add", "status": "In Progress"},
+                                {"description": "Verify", "status": "todo"}, {"task": "x", "status": "completed"}]}, ctx)
+    assert ctx.plan == [{"title": "Read calc.py", "status": "pending"}, {"title": "Fix add", "status": "in_progress"},
+                        {"title": "Verify", "status": "pending"}, {"title": "x", "status": "done"}]
+    with pytest.raises(ToolError, match='e.g. {"steps"'):
+        UpdatePlan().run({"steps": [{"status": "pending"}]}, ctx)
+    with pytest.raises(ToolError, match="must be a list"):
+        UpdatePlan().run({"steps": "do it"}, ctx)

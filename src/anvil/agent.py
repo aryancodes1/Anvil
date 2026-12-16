@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -9,6 +10,19 @@ from typing import Any, Callable
 from .context import CHARS_PER_TOKEN, COMPACT_PROMPT, ContextManager, render_transcript
 from .cost import CostTracker
 from .messages import STOP_MAX, STOP_REFUSAL, Message, ToolCall
+
+_NEXT_STEP = re.compile(r"\b(let'?s|let me|i will|i'll|i am going to|i'm going to|we will|we'll|we need to|we can|now we|next,? (?:i|we))\b"
+                        r"|^#+ *(?:current )?step\b", re.I | re.M)
+
+
+def announces_next_step(text: str) -> bool:
+    """The reply ends by announcing an action (or with an empty code block) instead of finishing."""
+    tail = text.strip()[-400:]
+    if not tail:
+        return True
+    if re.search(r"```[a-z]*\s*```\s*$", tail) or tail.endswith(":"):
+        return True
+    return bool(_NEXT_STEP.search(tail))
 from .providers.base import ContextTooLarge, Provider, ProviderError
 from .session import Session
 from .tools.base import ToolContext, ToolRegistry, ToolResult
@@ -225,13 +239,33 @@ class Agent:
         self._finish()
         return "[stopped by the user]"
 
+    def _unfinished_nudge(self, text: str) -> str | None:
+        """Small local models often say what they will do next and then stop without the tool call.
+        For providers that ask for it, catch that (at most twice in a row) and ask for the call."""
+        if not getattr(self.provider, "nudge_unfinished", False) or self.turn.get("nudges", 0) >= 2:
+            return None
+        unchanged = self.ctx.file_state.changes == self.turn.get("changes_at")
+        if not announces_next_step(text) and not (unchanged and "```" in text):
+            return None
+        self.turn["nudges"] = self.turn.get("nudges", 0) + 1
+        named = {n for n in self.registry.tools if n in text}
+        if not named and "verif" in text.lower() and "verify" in self.registry.tools:
+            named = {"verify"}
+        hint = getattr(self.provider, "call_format_hint", "")
+        if hint and len(named) == 1:
+            hint = hint.replace("TOOL_NAME", named.pop())
+        return ("You described a next step but made no tool call, so nothing happened. Code written in a reply "
+                "does not change any file: use edit_file or write_file. If the task is not finished, make the next "
+                "tool call now (one call, no explanation first). If it is finished, give your final answer."
+                + (f"\n{hint}" if hint else ""))
+
     def run(self, user_text: str) -> str:
         """Run one user request to completion. Returns the final assistant text."""
         self.stop_requested = False
         self.provider.on_notice = lambda text: self._emit("notice", text=text)
         self._add(Message("user", user_text))
         self.turn = {"changes_at": self.ctx.file_state.changes, "checkpoints_at": len(self.ctx.file_state.checkpoints),
-                     "rounds": 0, "verified": None, "plan_updated": False}
+                     "rounds": 0, "verified": None, "plan_updated": False, "nudges": 0}
         try:
             for _ in range(self.max_steps):
                 if self.stop_requested:
@@ -253,6 +287,11 @@ class Agent:
                         self._emit("notice", text="Output hit max_tokens; asking the model to continue.")
                         self._add(Message("user", "Your last reply was cut off by the output limit. Continue."))
                         continue
+                    nudge = self._unfinished_nudge(resp.message.content)
+                    if nudge:
+                        self._emit("notice", text="The model stopped mid-task; asking it to make the next tool call.")
+                        self._add(Message("user", nudge))
+                        continue
                     nudge = self._verification_gate()
                     if nudge:
                         self._add(Message("user", nudge))
@@ -260,6 +299,7 @@ class Agent:
                     self._finish()
                     return resp.message.content
 
+                self.turn["nudges"] = 0  # the cap counts nudges in a row, without a tool call between
                 for call in resp.message.tool_calls:
                     if self.stop_requested:
                         return self._stopped()

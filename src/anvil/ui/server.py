@@ -28,6 +28,8 @@ API
   GET  /api/ollama/pulls      progress of each download (bytes done / total, status, error)
   POST /api/ollama/forget     {model}  drop a finished or failed download from the list
   POST /api/pick              show the system folder dialog, return the chosen path
+  GET  /api/usage             tokens used: this session (by model), today, last 7 days, all time; context fill
+  POST /api/usage/clear       forget the saved history (this session's counts stay)
   GET  /api/hello             no token: lets the hosted page see that Anvil is running
 
 The page can also be served from the hosted site (Vercel). Then it calls this server from another
@@ -53,14 +55,14 @@ from urllib.parse import parse_qs, urlparse
 
 from ..agent import Agent, Event
 from ..context import ContextManager
-from ..cost import CostTracker
+from ..cost import CostTracker, UsageHistory
 from ..index.repomap import RepoIndex
 from ..index.walker import SKIP_DIRS
 from ..permissions import MODES, Permissions
 from ..prompts import build_system_prompt
 from ..providers import PROVIDERS, ProviderError, list_models, make_provider
 from ..providers.ollama_provider import OllamaClient, PullProgress, ollama_host
-from ..settings import KEY_VARS, Settings, pick_folder, recommend_models, total_ram_gb
+from ..settings import KEY_VARS, Settings, config_dir, pick_folder, recommend_models, total_ram_gb
 from ..session import Session
 from ..tools import ToolContext, ToolError, default_registry
 from ..tools.files import read_text, write_text
@@ -101,7 +103,8 @@ class UIState:
         self.provider_factory = provider_factory
         self.permissions = Permissions(mode, ask=self._ask, live_edits=True)
         self.registry = default_registry()
-        self.cost = CostTracker()
+        self.history = UsageHistory(config_dir() / "usage.json")
+        self.cost = CostTracker(on_record=self._usage_recorded)
         self.compact_at = compact_at
         self.verify_rounds = verify_rounds
         self.events: queue.Queue | None = None  # the open chat stream, if any
@@ -249,6 +252,21 @@ class UIState:
         p = self.pulls.get(name)
         if p and (p.done or p.error):
             self.pulls.pop(name)
+
+    # ---- token usage ----
+    def _usage_recorded(self, model: str, usage: Any, dollars: float | None) -> None:
+        self.history.record(model, usage, dollars)
+        self._push({"type": "usage", "model": model, "call": {"input": usage.input_tokens, "output": usage.output_tokens,
+                    "cache_read": usage.cache_read_tokens, "cache_write": usage.cache_write_tokens},
+                    "session": self.cost.to_dict(), "context": {"used": usage.context_tokens, "limit": self.compact_at}})
+
+    def usage(self) -> dict[str, Any]:
+        return {"session": self.cost.to_dict(), "history": self.history.summary(),
+                "context": {"used": getattr(self.agent, "last_prompt_tokens", 0), "limit": self.compact_at}}
+
+    def clear_usage_history(self) -> dict[str, Any]:
+        self.history.clear()
+        return self.usage()
 
     # ---- agent wiring ----
     def _provider(self, spec: str | None):
@@ -576,7 +594,7 @@ class UIState:
                 "verified": self.ctx.is_verified if self.ctx.file_state.changes else None,
                 "root": str(self.root), "name": self.root.name, "model": self.provider.label,
                 "mode": self.permissions.mode, "modes": list(MODES), "providers": list(PROVIDERS), "local_models": list_models(),
-                "cost": self.cost.report(), "busy": self.busy.locked(), "branch": self.branch(),
+                "cost": self.cost.report(), "usage": self.cost.to_dict(), "busy": self.busy.locked(), "branch": self.branch(),
                 "keys": {p: k["set"] for p, k in self.settings.key_status().items()}}
 
     def branch(self) -> str | None:
@@ -711,6 +729,8 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._json(200, {"reviews": state.pending_reviews()})
                 if url.path == "/api/browse":
                     return self._json(200, state.browse(q.get("path", "")))
+                if url.path == "/api/usage":
+                    return self._json(200, state.usage())
                 if url.path == "/api/settings":
                     return self._json(200, state.settings_info())
                 if url.path == "/api/ollama/pulls":
@@ -758,6 +778,8 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/open":
                     state.open_folder(data.get("path", ""))
                     return self._json(200, state.info())
+                if path == "/api/usage/clear":
+                    return self._json(200, state.clear_usage_history())
                 if path == "/api/pick":
                     return self._json(200, state.pick())
                 if path == "/api/keys":

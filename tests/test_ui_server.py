@@ -47,8 +47,10 @@ def req(base, path, state, method="GET", body=None, token=True, host=None):
         return e.code, e.read().decode()
 
 
-def events(raw):
-    return [json.loads(line[6:]) for line in raw.split("\n\n") if line.startswith("data: ")]
+def events(raw, usage=False):
+    """The streamed events; live token-usage updates are left out unless asked for."""
+    evs = [json.loads(line[6:]) for line in raw.split("\n\n") if line.startswith("data: ")]
+    return evs if usage else [e for e in evs if e["type"] != "usage"]
 
 
 def test_page_has_token_and_api_needs_it(ui):
@@ -623,3 +625,22 @@ def test_running_ui_is_found_and_reused(ui, tmp_path):
     assert find_running() is None  # an answer without our token is not ours
     clear_running(port)
     assert not running_file().exists()
+
+
+def test_token_usage_live_and_history(ui, tmp_path):
+    state, provider, base = ui
+    from conftest import reply
+    from anvil.messages import Usage
+    provider.script = [reply("hi", Usage(1200, 300, cache_read_tokens=50))]
+    code, raw = req(base, "/api/chat", state, "POST", {"text": "hello"})
+    ev = [e for e in events(raw, usage=True) if e["type"] == "usage"][0]
+    assert ev["call"] == {"input": 1200, "output": 300, "cache_read": 50, "cache_write": 0}
+    assert ev["session"]["total"] == 1550 and ev["context"]["used"] == 1250
+    data = json.loads(req(base, "/api/usage", state)[1])
+    assert data["session"]["calls"] == 1 and data["session"]["output"] == 300
+    model = next(iter(data["session"]["by_model"]))
+    assert data["session"]["by_model"][model]["input"] == 1200
+    assert data["history"]["today"]["total"] == 1550 and data["history"]["all"]["calls"] == 1
+    assert len(data["history"]["daily"]) == 7 and data["history"]["daily"][-1]["total"] == 1550
+    data = json.loads(req(base, "/api/usage/clear", state, "POST", {})[1])
+    assert data["history"]["all"]["calls"] == 0 and data["session"]["calls"] == 1

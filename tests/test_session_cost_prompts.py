@@ -64,3 +64,23 @@ def test_cost_has_no_dollar_figure_before_a_priced_call():
     assert "$" not in c.report()
     c.record("m", Usage(1_000_000, 0))
     assert "$1.0000" in c.report() and "partial" in c.report()
+
+
+def test_cost_by_model_and_usage_history(tmp_path):
+    from anvil.cost import CostTracker, UsageHistory
+    from anvil.messages import Usage
+    days = iter(["2026-12-15", "2026-12-17", "2026-12-17"])
+    hist = UsageHistory(tmp_path / "usage.json", today=lambda: next(days))
+    seen = []
+    t = CostTracker(on_record=lambda m, u, d: (seen.append((m, d)), hist.record(m, u, d)))
+    t.record("claude-haiku-5-5", Usage(1_000_000, 0))
+    t.record("qwen3:8b", Usage(100, 20))
+    d = t.to_dict()
+    assert d["by_model"]["claude-haiku-5-5"]["dollars"] == 0.1 and d["by_model"]["qwen3:8b"]["dollars"] is None
+    assert d["total"] == 1_000_120 and d["partial"] and seen[1] == ("qwen3:8b", None)
+    again = UsageHistory(tmp_path / "usage.json", today=lambda: "2026-12-17")
+    s = again.summary()
+    assert s["today"]["total"] == 120 and s["all"]["total"] == 1_000_120 and s["all"]["dollars"] == 0.1
+    assert [x["day"] for x in s["daily"]][-1] == "2026-12-17" and s["daily"][-3]["total"] == 1_000_000
+    again.clear()
+    assert again.summary()["all"]["calls"] == 0 and not (tmp_path / "usage.json").exists()

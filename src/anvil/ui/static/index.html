@@ -191,6 +191,20 @@
   .dlg .pull .bar { height: 6px; background: #3a3d41; border-radius: 3px; margin-top: 5px; overflow: hidden; }
   .dlg .pull .bar i { display: block; height: 100%; background: var(--accent); transition: width .4s; }
   .dlg .pull.ok .bar i { background: var(--green); } .dlg .pull.err .bar i { background: var(--red); }
+  .dlg .ucards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 8px 0; }
+  .dlg .ucard { background: #1f1f1f; border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+  .dlg .ucard .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .dlg .ucard .v { font-size: 18px; color: #fff; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .dlg .ucard .s { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .dlg table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .dlg th, .dlg td { text-align: right; padding: 3px 6px; border-bottom: 1px solid var(--border); }
+  .dlg th:first-child, .dlg td:first-child { text-align: left; font-family: var(--mono); }
+  .dlg th { color: var(--muted); font-weight: normal; }
+  .dlg .ctx { height: 6px; background: #3a3d41; border-radius: 3px; overflow: hidden; margin: 4px 0 2px; }
+  .dlg .ctx i { display: block; height: 100%; background: var(--accent); }
+  .dlg .days { display: flex; align-items: flex-end; gap: 4px; height: 70px; margin: 6px 0 2px; }
+  .dlg .days div { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; height: 100%; font-size: 10px; color: var(--muted); }
+  .dlg .days b { display: block; width: 100%; background: var(--accent); border-radius: 2px 2px 0 0; min-height: 1px; }
   .dlg .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
   .open-btn { margin: 4px 12px 8px; background: var(--accent); color: #fff; border: 0; border-radius: 2px; padding: 5px 0; }
   #plan { margin: 0 12px 6px; border: 1px solid var(--border); border-radius: 6px; background: #1f1f1f; display: none; flex: none; }
@@ -286,7 +300,7 @@
 
   <footer id="status">
     <span id="st-branch">⎇ anvil</span><span id="st-busy"></span>
-    <span class="right"><span id="st-checks"></span><span id="st-pos"></span><span id="st-lang"></span><span id="st-model"></span><span id="st-cost"></span></span>
+    <span class="right"><span id="st-checks"></span><span id="st-pos"></span><span id="st-lang"></span><span id="st-model"></span><span id="st-tokens" title="Token usage (click for details)" style="cursor:pointer"></span><span id="st-cost"></span></span>
   </footer>
 </div>
 
@@ -314,6 +328,13 @@
   <div class="row"><label>Download</label><input id="ol-pull-name" spellcheck="false" placeholder="model name, e.g. qwen2.5-coder:7b"><button id="ol-pull">Pull</button></div>
   <div class="msg-line" id="set-msg"></div>
   <div class="foot"><button class="primary" id="set-close">Done</button></div>
+</div></div>
+
+<div class="dlg-bg" id="usage-bg"><div class="dlg">
+  <h2>Token usage</h2>
+  <p>Counted from what each model reports. Saved on this computer only, in <code>~/.config/anvil/usage.json</code>.</p>
+  <div id="usage-body"></div>
+  <div class="foot"><button id="usage-clear" title="Forget the saved history">Clear history</button><button class="primary" id="usage-close">Done</button></div>
 </div></div>
 
 <div class="dlg-bg" id="connect-bg"><div class="dlg">
@@ -360,10 +381,8 @@ const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">"
 
 /* ---------- info / status ---------- */
 function costLabel(report) {
-  const dollars = report.match(/\$[\d.]+/);
-  const io = report.match(/in ([\d,]+) \| out ([\d,]+)/);
-  const tokens = io ? `${io[1]} in · ${io[2]} out` : "";
-  return dollars && !report.includes("partial") ? dollars[0] : tokens;
+  const dollars = report.match(/\$[\d.]+/);  // tokens have their own Σ label next to this
+  return dollars ? dollars[0] + (report.includes("partial") ? "+" : "") : "";
 }
 async function loadInfo() {
   const info = await api("/api/info");
@@ -382,6 +401,7 @@ async function loadInfo() {
   $("st-checks").textContent = (info.checks.length ? "checks: " + info.checks.map((c) => c.name).join(", ") : "no checks detected") + (v ? " · " + v : "");
   $("st-checks").title = info.checks.map((c) => c.command).join("\n");
   $("st-cost").textContent = costLabel(info.cost);
+  setTokenLabel(info.usage);
   state.startBusy = info.busy;
   const sel = $("mode");
   if (!sel.options.length) info.modes.forEach((m) => sel.add(new Option(m, m)));
@@ -886,6 +906,9 @@ async function sendChat() {
       if (ev.plan && ev.plan.length) renderPlan(ev.plan);
       $("messages").appendChild(summaryCard(ev)); scrollChat();
       if (ev.changed.length) edited = true;
+    } else if (ev.type === "usage") {
+      setTokenLabel(ev.session);
+      if ($("usage-bg").style.display === "flex") showUsage();
     } else if (ev.type === "compact" || ev.type === "notice") {
       addMsg("notice", ev.text || `history compacted (${ev.before} → ${ev.after} messages)`);
     } else if (ev.type === "done") {
@@ -968,6 +991,46 @@ $("pk-up").onclick = () => picker.parent && browse(picker.parent);
 $("pk-open").onclick = () => openFolder($("pk-path").value.trim() || picker.path);
 $("pk-path").onkeydown = (e) => { if (e.key === "Enter") browse($("pk-path").value.trim()); if (e.key === "Escape") hidePicker(); };
 $("picker-bg").onclick = (e) => { if (e.target === $("picker-bg")) hidePicker(); };
+
+/* ---------- token usage ---------- */
+const fmtTok = (n) => n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 1 : 2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k" : String(n || 0);
+const fmtUsd = (d) => d == null ? "" : d < 0.01 ? "<$0.01" : "$" + d.toFixed(2);
+function setTokenLabel(u) {
+  if (!u) return;
+  $("st-tokens").textContent = "Σ " + fmtTok(u.total) + " tokens";
+  $("st-tokens").title = `This session: ${u.input.toLocaleString()} in · ${u.output.toLocaleString()} out · ${(u.cache_read + u.cache_write).toLocaleString()} cache · ${u.calls} calls (click for details)`;
+}
+function usageCard(label, t, sub) {
+  return `<div class="ucard"><div class="k">${label}</div><div class="v">${fmtTok(t.total)}</div>
+    <div class="s">${sub || `${fmtTok(t.input)} in · ${fmtTok(t.output)} out`}${t.dollars != null ? " · " + fmtUsd(t.dollars) : ""}</div></div>`;
+}
+function modelTable(byModel) {
+  const rows = Object.entries(byModel || {}).sort((a, b) => (b[1].input + b[1].output) - (a[1].input + a[1].output));
+  if (!rows.length) return '<p>No model calls yet.</p>';
+  return `<table><tr><th>Model</th><th>Calls</th><th>Input</th><th>Output</th><th>Cache</th><th>Cost</th></tr>` +
+    rows.map(([m, t]) => `<tr><td>${esc(m)}</td><td>${t.calls}</td><td>${t.input.toLocaleString()}</td><td>${t.output.toLocaleString()}</td>
+      <td>${(t.cache_read + t.cache_write).toLocaleString()}</td><td>${t.dollars != null ? fmtUsd(t.dollars) : "free / n.a."}</td></tr>`).join("") + "</table>";
+}
+function renderUsage(u) {
+  const s = u.session, h = u.history, ctx = u.context || {};
+  const pct = ctx.limit ? Math.min(100, Math.round(100 * (ctx.used || 0) / ctx.limit)) : 0;
+  const max = Math.max(1, ...h.daily.map((d) => d.total));
+  $("usage-body").innerHTML = `<div class="ucards">${usageCard("This session", s, `${s.calls} calls · ${fmtTok(s.input)} in · ${fmtTok(s.output)} out`)}${usageCard("Today", h.today)}${usageCard("Last 7 days", h.week)}${usageCard("All time", h.all)}</div>
+    <h3>Context window</h3><div class="ctx"><i style="width:${pct}%"></i></div>
+    <p style="margin:0">${(ctx.used || 0).toLocaleString()} of ${(ctx.limit || 0).toLocaleString()} tokens in the last request (${pct}%). Above the limit, older history is summarised.</p>
+    <h3>This session by model</h3>${modelTable(s.by_model)}
+    <h3>Last 7 days</h3><div class="days">${h.daily.map((d) => `<div title="${d.day}: ${d.total.toLocaleString()} tokens"><b style="height:${Math.round(60 * d.total / max)}px"></b>${d.day.slice(8)}</div>`).join("")}</div>
+    <h3>All time by model</h3>${modelTable(h.all.by_model)}`;
+}
+async function showUsage() {
+  $("usage-bg").style.display = "flex";
+  try { renderUsage(await api("/api/usage")); } catch (e) { $("usage-body").textContent = e.message; }
+}
+const hideUsage = () => { $("usage-bg").style.display = "none"; };
+$("st-tokens").onclick = showUsage;
+$("usage-close").onclick = hideUsage;
+$("usage-bg").onclick = (e) => { if (e.target === $("usage-bg")) hideUsage(); };
+$("usage-clear").onclick = async () => { if (confirm("Forget the saved token history? This session's counts stay.")) renderUsage(await api("/api/usage/clear", { method: "POST", body: "{}" })); };
 
 /* ---------- settings: API keys and Ollama ---------- */
 const KEY_INFO = { anthropic: ["Anthropic", "sk-ant-…", "https://console.anthropic.com/settings/keys"],
@@ -1181,7 +1244,7 @@ $("new-chat").onclick = async () => { if (state.busy) return; await api("/api/cl
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveActive(); }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") { e.preventDefault(); showPicker(); }
-  if (e.key === "Escape") { hidePicker(); hideSettings(); }
+  if (e.key === "Escape") { hidePicker(); hideSettings(); hideUsage(); }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") { e.preventDefault(); const p = $("panel"); const hidden = p.style.display === "none"; p.style.display = hidden ? "flex" : "none"; $("center").style.setProperty("--term-h", hidden ? "220px" : "0px"); }
 });
 window.addEventListener("beforeunload", (e) => { if (state.tabs.some((t) => t.dirty)) { e.preventDefault(); e.returnValue = ""; } });

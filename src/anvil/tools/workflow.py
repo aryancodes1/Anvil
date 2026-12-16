@@ -7,6 +7,11 @@ from ..verify import Check, all_passed, run_checks, summarize
 from .base import Tool, ToolContext, ToolError, ToolResult
 
 STATUSES = ("pending", "in_progress", "done", "failed")
+STATUS_ALIASES = {"todo": "pending", "not_started": "pending", "not started": "pending", "open": "pending",
+                  "in progress": "in_progress", "in-progress": "in_progress", "active": "in_progress", "doing": "in_progress",
+                  "completed": "done", "complete": "done", "finished": "done", "error": "failed"}
+TITLE_KEYS = ("title", "step", "name", "description", "task", "text")
+EXAMPLE = '{"steps": [{"title": "Fix add() in calc.py", "status": "in_progress"}, {"title": "Verify", "status": "pending"}]}'
 
 
 class UpdatePlan(Tool):
@@ -41,13 +46,21 @@ class UpdatePlan(Tool):
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         steps = []
-        for i, s in enumerate(args["steps"], 1):
-            if not isinstance(s, dict) or not isinstance(s.get("title"), str) or not s["title"].strip():
-                raise ToolError(f"step {i} needs a title")
-            status = s.get("status", "pending")
+        raw = args["steps"]
+        if not isinstance(raw, list):
+            raise ToolError(f"steps must be a list, e.g. {EXAMPLE}")
+        for i, s in enumerate(raw, 1):
+            # small models name the fields freely ("step", "description", plain strings): accept the obvious ones
+            if isinstance(s, str):
+                s = {"title": s}
+            title = next((s.get(k) for k in TITLE_KEYS if isinstance(s, dict) and isinstance(s.get(k), str)), None)
+            if not title or not title.strip():
+                raise ToolError(f"step {i} needs a title, e.g. {EXAMPLE}")
+            status = str(s.get("status") or "pending").strip().lower()
+            status = STATUS_ALIASES.get(status, status)
             if status not in STATUSES:
                 raise ToolError(f"step {i} status must be one of {', '.join(STATUSES)}")
-            steps.append({"title": s["title"].strip(), "status": status})
+            steps.append({"title": title.strip(), "status": status})
         if not steps:
             raise ToolError("the plan needs at least one step")
         if sum(1 for s in steps if s["status"] == "in_progress") > 1:

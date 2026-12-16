@@ -42,14 +42,14 @@ def chunks(text="", tool_calls=None, done_reason="stop"):
 
 def test_streams_text_and_sets_context_size():
     seen = []
-    p = OllamaProvider(model="qwen2.5-coder:7b", client=FakeClient(chunks("Hel|lo")), on_text=seen.append, num_ctx=16384)
+    p = OllamaProvider(model="qwen3:8b", client=FakeClient(chunks("Hel|lo")), on_text=seen.append, num_ctx=16384)
     r = p.complete("sys", [Message(role="user", content="hi")], TOOLS)
     assert r.message.content == "Hello" and seen == ["Hel", "lo"]
     assert r.stop_reason == STOP_END and r.usage.input_tokens == 120 and r.usage.output_tokens == 7
     body = p.client.bodies[0]
-    assert body["options"]["num_ctx"] == 16384 and body["model"] == "qwen2.5-coder:7b"
+    assert body["options"]["num_ctx"] == 16384 and body["model"] == "qwen3:8b"
     assert body["tools"][0]["function"]["name"] == "read_file"
-    assert body["messages"][0] == {"role": "system", "content": "sys"}
+    assert body["messages"][0]["content"].startswith("sys\n\nTool calls:")  # the short reminder for small models
 
 
 def test_native_tool_calls_and_length_stop():
@@ -154,7 +154,7 @@ def test_real_http_round_trip(fake_ollama):
     host, requests = fake_ollama
     client = OllamaClient(host)
     assert list_models(client) == ["qwen2.5-coder:7b", "llama3.2:3b"]
-    p = OllamaProvider(model="qwen2.5-coder:7b", client=client)
+    p = OllamaProvider(model="qwen3:8b", client=client)
     assert p.complete("s", [Message(role="user", content="hi")], TOOLS).message.content == "ok!"
     assert requests[0]["stream"] is True and requests[0]["tools"]
     with pytest.raises(ProviderError, match="ollama pull missing"):
@@ -180,3 +180,60 @@ def test_pull_progress_sums_layers():
     p.update({"status": "success"})
     d = p.to_dict()
     assert d["done"] and d["percent"] == 100.0 and d["completed"] == 1000
+
+
+def test_bare_json_call_in_text_is_run_and_not_shown():
+    # qwen2.5-coder writes the call as plain JSON in its reply instead of the tool-call channel
+    seen = []
+    p = OllamaProvider(client=FakeClient(chunks('{"name": "read_file", |"arguments": {"path": "main.py"}}')), on_text=seen.append)
+    r = p.complete("s", [Message(role="user", content="x")], TOOLS)
+    assert r.stop_reason == STOP_TOOL and r.message.tool_calls[0].name == "read_file"
+    assert r.message.tool_calls[0].arguments == {"path": "main.py"} and r.message.content == ""
+    assert "".join(seen) == ""  # the raw JSON never reaches the chat
+
+
+def test_fenced_and_text_calls_in_native_mode_and_plain_json_kept():
+    from anvil.providers.ollama_provider import parse_text_tool_calls
+    text, calls = parse_text_tool_calls('Reading it.\n```json\n{"name": "read_file", "arguments": {"path": "a"}}\n```', {"read_file"})
+    assert [c.name for c in calls] == ["read_file"] and text == "Reading it."
+    text, calls = parse_text_tool_calls('Config: {"name": "app", "debug": true} done', {"read_file"})
+    assert calls == [] and "debug" in text
+    text, calls = parse_text_tool_calls('{"name": "verify"} then {"name": "read_file", "arguments": "{\\"path\\": \\"b\\"}"}', {"read_file", "verify"})
+    assert [(c.name, c.arguments) for c in calls] == [("verify", {}), ("read_file", {"path": "b"})]
+
+
+def test_text_that_only_starts_like_json_is_still_streamed():
+    seen = []
+    p = OllamaProvider(client=FakeClient(chunks('{"a": 1}| is the config')), on_text=seen.append)
+    r = p.complete("s", [Message(role="user", content="x")], TOOLS)
+    assert r.message.tool_calls == [] and "".join(seen) == '{"a": 1} is the config'
+
+
+def test_coder_models_use_text_tool_calls_with_override():
+    from anvil.providers.ollama_provider import prefers_text_tools
+    assert prefers_text_tools("qwen2.5-coder:7b", env={}) and not prefers_text_tools("qwen3:8b", env={})
+    assert not prefers_text_tools("qwen2.5-coder:7b", env={"OLLAMA_TEXT_TOOLS": "0"})
+    assert prefers_text_tools("gpt-oss:20b", env={"OLLAMA_TEXT_TOOLS": "1"})
+    p = OllamaProvider(model="qwen2.5-coder:7b", client=FakeClient(chunks("x")))
+    body = p.build_body("s", [Message(role="user", content="x")], TOOLS)
+    assert "tools" not in body and "<tool_call>" in body["messages"][0]["content"]
+
+
+def test_arguments_only_block_names_its_tool():
+    from anvil.providers.base import ToolSpec
+    from anvil.providers.ollama_provider import infer_tool, parse_text_tool_calls
+    tools = [ToolSpec("grep", "", {"properties": {"pattern": {}, "path": {}}, "required": ["pattern"]}),
+             ToolSpec("read_file", "", {"properties": {"path": {}, "offset": {}}, "required": ["path"]})]
+    assert infer_tool({"pattern": "def add", "path": "x.py"}, tools) == "grep"
+    assert infer_tool({"path": "x.py"}, tools) == "read_file"
+    assert infer_tool({"colour": "red"}, tools) is None
+    text, calls = parse_text_tool_calls('Look:\n```json\n{"pattern": "def add"}\n```', {"grep", "read_file"}, tools)
+    assert [(c.name, c.arguments) for c in calls] == [("grep", {"pattern": "def add"})]
+    _, calls = parse_text_tool_calls('```json\n{"colour": "red"}\n```', {"grep", "read_file"}, tools)
+    assert calls == []
+
+
+def test_leaked_template_tokens_are_removed():
+    p = OllamaProvider(model="qwen3:8b", client=FakeClient([{"message": {"content": "Reading it.\n<|im_start|>"}},
+                                                               {"message": {"content": "done"}, "done": True}]))
+    assert p.complete("s", [Message(role="user", content="x")], TOOLS).message.content == "Reading it.\ndone"

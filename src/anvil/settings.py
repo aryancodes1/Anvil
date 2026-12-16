@@ -122,7 +122,7 @@ MODEL_PICKS: list[tuple[str, float, int, str]] = [
     ("qwen3:14b", 9.3, 16, "best fit for 16 GB: clean tool calls"),
     ("qwen2.5-coder:14b", 9.0, 16, "strong code writer for 16 GB"),
     ("qwen3:8b", 5.2, 12, "good all-rounder with tool calls"),
-    ("qwen2.5-coder:7b", 4.7, 8, "the classic 8 GB coder"),
+    ("qwen2.5-coder:7b", 4.7, 8, "classic 8 GB coder; shaky at multi-step tool use"),
     ("qwen3:4b", 2.5, 8, "small, still calls tools"),
     ("qwen2.5-coder:3b", 1.9, 6, "for small laptops"),
     ("qwen2.5-coder:1.5b", 1.0, 4, "tiny: quick edits only"),

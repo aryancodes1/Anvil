@@ -273,3 +273,43 @@ def test_writing_shell_command_gets_an_untracked_changes_notice(ctx):
     agent2, _, events2 = make(ctx, [call("bash", {"command": "ls"}), reply("done")])
     agent2.run("list")
     assert not any(e.kind == "notice" and "not tracked" in e.data.get("text", "") for e in events2)
+
+
+def test_announces_next_step():
+    from anvil.agent import announces_next_step
+    assert announces_next_step("The bug is in calc.py. Let's read test_calc.py next.")
+    assert announces_next_step("### Current Step: Read the file\n\n```bash\n\n```")
+    assert announces_next_step("Now I will run the tests:")
+    assert not announces_next_step("Fixed `add` in calc.py; test_calc.py passes and verify is green.")
+
+
+def test_small_model_nudged_to_make_the_call(ctx):
+    provider = FakeProvider([reply("Found it. Let me read calc.py now."), call("read_file", {"path": "f.txt"}),
+                             reply("Done: it says hi.")])
+    provider.nudge_unfinished = True
+    (ctx.root / "f.txt").write_text("hi\n")
+    agent = Agent(provider, default_registry(), ctx, "sys")
+    assert agent.run("what does f.txt say?") == "Done: it says hi."
+    assert any("made no tool call" in m.content for m in agent.messages if m.role == "user")
+
+
+def test_nudges_are_capped_and_off_by_default(ctx):
+    talk = [reply("Let's look again.") for _ in range(4)]
+    provider = FakeProvider(list(talk))
+    agent = Agent(provider, default_registry(), ctx, "sys")
+    assert agent.run("hi") == "Let's look again."  # cloud models: never nudged
+    provider = FakeProvider(list(talk))
+    provider.nudge_unfinished = True
+    agent = Agent(provider, default_registry(), ctx, "sys")
+    agent.run("hi")
+    assert sum("made no tool call" in m.content for m in agent.messages if m.role == "user") == 2
+
+
+def test_nudge_shows_call_format_for_text_mode_models(ctx):
+    provider = FakeProvider([reply("Let's run the verification now."), reply("All good.")])
+    provider.nudge_unfinished = True
+    provider.call_format_hint = 'Write it exactly like this: <tool_call>{"name": "TOOL_NAME", "arguments": {...}}</tool_call>'
+    agent = Agent(provider, default_registry(), ctx, "sys")
+    agent.run("check it")
+    nudge = [m.content for m in agent.messages if m.role == "user" and "made no tool call" in m.content][0]
+    assert '<tool_call>{"name": "verify"' in nudge

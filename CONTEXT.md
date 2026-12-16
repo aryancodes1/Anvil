@@ -29,6 +29,7 @@ Each step's check is its test file; a step is done when `pytest tests/<file>` pa
 | 20 | Groq pacing (0.5 s between calls) and wait-and-retry on rate limits | `providers/openai_provider.py` | `tests/test_provider_openai.py` | done |
 | 21 | Explorer file operations: new, rename, move (drag), delete to Trash, duplicate, copy path, reveal | `ui/server.py`, `ui/static/index.html` | `tests/test_ui_server.py` + browser check | done |
 | 22 | Hosted page on Vercel + local agent: Settings panel for API keys, Ollama server/models/pull, native folder dialog, recent folders, CORS allow-list, `anvil --ui --web` | `settings.py`, `ui/server.py`, `ui/static/index.html`, `vercel.json` | `tests/test_settings.py`, `tests/test_ui_server.py` + browser check | done (local + cross-origin check; Vercel deploy needs an account) |
+| 22b | Small local models: text tool calls for coder models, call rescue from text, short local prompt, next-step nudges; token usage panel and history | `providers/ollama_provider.py`, `agent.py`, `prompts.py`, `cost.py`, `ui/` | `tests/test_provider_ollama.py`, `tests/test_agent.py`, `tests/test_session_cost_prompts.py`, `tests/test_ui_server.py` + live runs | done |
 
 ## Next steps (not started)
 

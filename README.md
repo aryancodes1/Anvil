@@ -163,6 +163,17 @@ with their exact `ollama pull` names and download sizes (for example `qwen3:14b`
 Mac). Press **Pull** on one, or click its name to copy it into the box. Each download shows a
 live progress bar with MB/GB done, total and percent, and keeps going if you close Settings.
 
+**Small local models.** 7-14B models often say what they will do and then stop, or write a tool
+call as plain JSON in their reply. Anvil handles both: it gives local models a shorter, concrete
+system prompt; it reads tool calls written as text (`<tool_call>` blocks, JSON code blocks, bare
+JSON, even a block holding only a tool's arguments); and when a local model stops after announcing
+a step without calling a tool, it asks for the call (up to twice in a row). Coder models whose
+native tool calling is unreliable in Ollama (`qwen2.5-coder`, `deepseek-coder`, `codellama`, …)
+use text tool calls by default; `OLLAMA_TEXT_TOOLS=1` or `0` forces the choice. A 7B coder model
+still finishes a multi-step task only some of the time: in our runs `qwen2.5-coder:7b` now calls
+tools every time but fixed a one-line bug in only some runs. For agent work prefer a newer model
+with native tool calling (`qwen3:8b`, `qwen3:14b`, `qwen3-coder:30b`, `gpt-oss:20b`).
+
 Anvil talks to Ollama's native API so it can set the context window. Ollama's own default
 silently cuts long prompts. The window is `OLLAMA_NUM_CTX`, default 32768, and `OLLAMA_HOST`
 points Anvil at another machine. Models without native tool calling still work: Anvil describes
@@ -235,7 +246,12 @@ and the server checks the Host header to block DNS-rebinding attacks.
     its next turn, and must read the file again before editing it.
   - Shell commands still ask for approval in `ask` mode.
 - **Status bar.** Shows the branch, the detected checks, whether the latest changes are verified,
-  the model, and the token count or cost.
+  the model, the cost where it is known, and **Σ tokens** used this session.
+- **Token usage.** Click **Σ tokens** for the usage panel: this session, today, the last 7 days
+  and all time, each split into input, output and cache tokens and by model (with cost where the
+  price is known), a 7-day chart, and how full the context window was on the last request. It
+  updates live while the agent works. The history is kept on your computer in
+  `~/.config/anvil/usage.json`; **Clear history** forgets it.
 
 ## Verification first
 
