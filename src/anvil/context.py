@@ -4,8 +4,9 @@ Two levers, in order:
 1. Prevent: every tool result is capped; overflow goes to a spill file the
    model can page through with read_file, instead of sitting in history.
 2. Compact: when the prompt grows past a threshold, summarize the work so far
-   and restart the conversation from that summary (a fresh conversation, so
-   no provider history-editing rules are broken).
+   and restart the conversation from that summary. The user's open request and
+   the most recent steps are carried over word for word, whole steps only (a
+   call always stays with its results), so the history stays valid everywhere.
 """
 from __future__ import annotations
 
@@ -79,29 +80,47 @@ class ContextManager:
     def __init__(self, compact_at_tokens: int = 120_000) -> None:
         self.compact_at_tokens = compact_at_tokens
 
-    def should_compact(self, messages: list[Message], last_prompt_tokens: int = 0) -> bool:
+    def should_compact(self, messages: list[Message], last_prompt_tokens: int = 0, limit: int | None = None) -> bool:
         """Use the real prompt size from the last API call when known, else an estimate."""
         size = max(last_prompt_tokens, estimate_messages(messages))
-        return size >= self.compact_at_tokens and len(messages) > 2
+        return size >= (limit or self.compact_at_tokens) and len(messages) > 2
 
     @staticmethod
-    def first_user_request(messages: list[Message]) -> str:
-        for m in messages:
-            if m.role == "user":
-                return m.content
+    def open_request(messages: list[Message]) -> str:
+        """What the user last asked for, skipping messages the harness wrote (verification failures,
+        "continue" nudges) and reading through an earlier compaction."""
+        for m in reversed(messages):
+            if m.role == "user" and m.request != "":
+                return m.content if m.request is None else m.request
         return ""
 
-    def compacted_history(self, summary: str, messages: list[Message]) -> list[Message]:
-        """The new conversation: one user message carrying the summary and the open request."""
-        last_user = ""
-        for m in reversed(messages):
-            if m.role == "user":
-                last_user = m.content
+    @staticmethod
+    def recent_steps(messages: list[Message], budget: int) -> list[Message]:
+        """The longest run of whole steps at the end that fits in `budget` tokens. It starts at an
+        assistant message, so no tool result is kept without its call."""
+        start, used = len(messages), 0
+        for i in range(len(messages) - 1, 0, -1):
+            used += estimate_messages([messages[i]])
+            if used > budget:
                 break
+            if messages[i].role == "assistant":
+                start = i
+        return messages[start:]
+
+    def compacted_history(self, summary: str, messages: list[Message], keep_tokens: int = 0) -> list[Message]:
+        """The new conversation: a user message with the summary and the open request, then the most
+        recent steps (up to `keep_tokens`) unchanged."""
+        request = self.open_request(messages)
+        recent = self.recent_steps(messages, keep_tokens)
+        last = messages[-1] if messages else None
+        pending = ""  # a harness message the model has not answered yet, e.g. failing checks
+        if last is not None and last.role == "user" and last.request == "" and not recent:
+            pending = f"The harness's latest message was:\n{last.content}\n\n"
         text = (
             "This session was compacted to save context. Summary of the work so far:\n\n"
             f"{summary.strip()}\n\n"
-            f"The most recent request was:\n{last_user}\n\n"
+            f"The most recent request was:\n{request}\n\n"
+            f"{pending}"
             "Continue from where the work left off. Re-read any file before editing it."
         )
-        return [Message(role="user", content=text)]
+        return [Message(role="user", content=text, request=request), *recent]

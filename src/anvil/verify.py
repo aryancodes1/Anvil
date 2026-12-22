@@ -11,14 +11,14 @@ Detection, in order of preference:
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
-import signal
-import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Callable
+
+from .proc import child_env, run_shell
 
 OUTPUT_TAIL = 4000
 DEFAULT_TIMEOUT = 600
@@ -56,10 +56,10 @@ def _has_python_tests(root: Path) -> bool:
     pyproject = root / "pyproject.toml"
     if pyproject.exists() and "[tool.pytest" in pyproject.read_text(errors="replace"):
         return True
-    for d in (root, root / "tests", root / "test"):
-        if d.is_dir() and any(d.glob("test_*.py")) or (d.is_dir() and any(d.glob("*_test.py"))):
-            return True
-    return False
+    if any(root.glob("test_*.py")) or any(root.glob("*_test.py")):
+        return True
+    return any(d.is_dir() and (any(d.rglob("test_*.py")) or any(d.rglob("*_test.py")))  # tests/unit/... too
+               for d in (root / "tests", root / "test"))
 
 
 def _node_runner(root: Path) -> str:
@@ -89,7 +89,7 @@ def detect_checks(root: Path) -> list[Check]:
     if pkg.exists():
         try:
             scripts = json.loads(pkg.read_text()).get("scripts", {}) or {}
-        except ValueError:
+        except (ValueError, AttributeError):
             scripts = {}
         runner = _node_runner(root)
         for name in ("typecheck", "lint", "test", "build"):
@@ -113,36 +113,40 @@ def detect_checks(root: Path) -> list[Check]:
 
 def configured_checks(root: Path, cfg: dict | None) -> list[Check] | None:
     cmds = (cfg or {}).get("verify")
+    if isinstance(cmds, str):
+        cmds = [cmds]  # "verify": "pytest -q" means one command, not one per letter
+    if not isinstance(cmds, list):
+        return None
+    cmds = [c for c in cmds if isinstance(c, str) and c.strip()]
     if not cmds:
         return None
-    return [Check(c.split()[0] if c.split() else c, c) for c in cmds]
+    return [Check(c.split()[0], c) for c in cmds]
 
 
-def run_check(check: Check, root: Path, timeout: int = DEFAULT_TIMEOUT) -> CheckResult:
-    env = dict(os.environ, CI="1", PAGER="cat", NO_COLOR="1", FORCE_COLOR="0", TERM="dumb")
+def run_check(check: Check, root: Path, timeout: int = DEFAULT_TIMEOUT,
+              should_stop: Callable[[], bool] | None = None) -> CheckResult:
+    env = child_env(CI="1", PAGER="cat", NO_COLOR="1", FORCE_COLOR="0", TERM="dumb")
     start = time.monotonic()
-    proc = subprocess.Popen(["bash", "-c", check.command], cwd=root, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-    try:
-        out, _ = proc.communicate(timeout=timeout)
-        code = proc.returncode
-        text = out.decode("utf-8", "replace")
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        out, _ = proc.communicate()
+    res = run_shell(check.command, root, env, timeout, should_stop)
+    code = res.code
+    text = res.output.decode("utf-8", "replace")
+    if res.timed_out or res.stopped:
         code = -1
-        text = out.decode("utf-8", "replace") + f"\n[timed out after {timeout}s]"
+        text += f"\n[timed out after {timeout}s]" if res.timed_out else "\n[stopped by the user]"
     duration = round(time.monotonic() - start, 2)
     tail = text if len(text) <= OUTPUT_TAIL else "...\n" + text[-OUTPUT_TAIL:]
     return CheckResult(check.name, check.command, code == 0, code, duration, tail.strip())
 
 
-def run_checks(checks: list[Check], root: Path, timeout: int = DEFAULT_TIMEOUT) -> list[CheckResult]:
-    """Run every check (no early stop, so the model sees all failures at once)."""
-    return [run_check(c, root, timeout) for c in checks]
+def run_checks(checks: list[Check], root: Path, timeout: int = DEFAULT_TIMEOUT,
+               should_stop: Callable[[], bool] | None = None) -> list[CheckResult]:
+    """Run every check (no early stop, so the model sees all failures at once). The user's Stop ends it."""
+    results = []
+    for c in checks:
+        results.append(run_check(c, root, timeout, should_stop))
+        if should_stop and should_stop():
+            break
+    return results
 
 
 def summarize(results: list[CheckResult], with_output: bool = True) -> str:

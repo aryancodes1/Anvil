@@ -15,7 +15,7 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .walker import list_files
+from .walker import list_files, split_lines
 
 MAX_FILE_BYTES = 1_000_000
 INDEX_VERSION = 1
@@ -84,7 +84,7 @@ def extract_symbols(text: str, suffix: str) -> list[Symbol]:
     if not patterns:
         return []
     out: list[Symbol] = []
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(split_lines(text), 1):
         if len(line) > 400:
             continue
         for regex, kind in patterns:

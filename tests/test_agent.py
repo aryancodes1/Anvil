@@ -85,7 +85,8 @@ def test_compaction_replaces_history(ctx, tmp_path):
     assert any(e.kind == "compact" for e in events)
     assert provider.requests[1]["tools"] == []  # summarizer gets no tools
     final_request = provider.requests[2]["messages"]
-    assert len(final_request) == 1 and "SUMMARY OF WORK" in final_request[0].content
+    assert "SUMMARY OF WORK" in final_request[0].content and "task" in final_request[0].content
+    assert [m.role for m in final_request] == ["user", "assistant", "tool"]  # the latest step is kept whole
     assert [m.content for m in session.load()][-1] == "finished"
 
 
@@ -221,7 +222,7 @@ def test_request_too_large_compacts_and_retries(ctx):
     agent = Agent(provider, default_registry(), ctx, "SYS", on_event=events.append,
                   messages=[Message("user", "old"), Message("assistant", "old reply")])
     assert agent.run("next") == "answer"
-    assert agent.context.compact_at_tokens == 4800
+    assert agent.compact_limit == 4800
     assert any(e.kind == "compact" for e in events)
     assert len(provider.requests[0]["messages"][0].content) < 8000 * 4  # the summary request fits the limit
 
@@ -265,14 +266,14 @@ def test_stop_ends_the_turn_before_the_next_tool(ctx):
     assert agent.messages[-1].role == "tool"  # the unanswered call got a result
 
 
-def test_writing_shell_command_gets_an_untracked_changes_notice(ctx):
-    # BUGS.md #26
-    agent, _, events = make(ctx, [call("bash", {"command": "echo hi > notes.txt"}), reply("done")], verify_rounds=0)
-    agent.run("write notes")
-    assert any(e.kind == "notice" and "not tracked by Keep/Undo" in e.data["text"] for e in events)
+def test_shell_write_that_cannot_be_undone_gets_a_notice(ctx):
+    # BUGS.md #26, #30: a binary file is noticed, but its old content is not kept
+    agent, _, events = make(ctx, [call("bash", {"command": "printf 'a\\0b' > data.bin"}), reply("done")], verify_rounds=0)
+    agent.run("write data")
+    assert any(e.kind == "notice" and "cannot restore" in e.data["text"] for e in events)
     agent2, _, events2 = make(ctx, [call("bash", {"command": "ls"}), reply("done")])
     agent2.run("list")
-    assert not any(e.kind == "notice" and "not tracked" in e.data.get("text", "") for e in events2)
+    assert not any(e.kind == "notice" and "cannot restore" in e.data.get("text", "") for e in events2)
 
 
 def test_announces_next_step():
@@ -313,3 +314,99 @@ def test_nudge_shows_call_format_for_text_mode_models(ctx):
     agent.run("check it")
     nudge = [m.content for m in agent.messages if m.role == "user" and "made no tool call" in m.content][0]
     assert '<tool_call>{"name": "verify"' in nudge
+
+
+def test_script_that_writes_files_triggers_the_verification_gate(ctx):
+    # BUGS.md #30: `python gen.py` looked harmless to the text guess, so the gate was skipped
+    (ctx.root / "test_a.py").write_text("def test_a():\n    assert False\n")
+    write = "python3 -c \"open('b.py', 'w').write('x = 1')\""
+    agent, provider, events = make(ctx, [call("bash", {"command": write}), reply("done"), reply("gave up")], verify_rounds=1)
+    agent.run("generate b.py")
+    assert "verification FAILED" in provider.requests[2]["messages"][-1].content
+    summary = [e for e in events if e.kind == "summary"][-1].data
+    assert summary["changed"] == ["b.py"] and summary["verified"] is False
+
+
+def test_compaction_carries_the_users_request_not_a_harness_message(ctx):
+    # BUGS.md #31
+    agent, _, _ = make(ctx, [reply("SUM"), reply("SUM2")])
+    agent.messages = [Message("user", "REAL TASK"), Message("assistant", "x" * 200_000),
+                      Message("user", "Automatic verification FAILED: test_a", request="")]
+    assert agent.compact()
+    text = agent.messages[0].content
+    assert "most recent request was:\nREAL TASK" in text and "verification FAILED: test_a" in text
+    agent.messages.append(Message("assistant", "y" * 200_000))
+    agent.compact()  # a second compaction still knows the request, and does not nest the first
+    assert "most recent request was:\nREAL TASK\n" in agent.messages[0].content
+    assert agent.messages[0].content.count("This session was compacted") == 1
+
+
+def test_compaction_without_a_summary_keeps_the_history(ctx):
+    # BUGS.md #31
+    agent, _, events = make(ctx, [reply("  ")])
+    agent.messages = [Message("user", "t"), Message("assistant", "a"), Message("assistant", "b")]
+    assert agent.compact() is False and len(agent.messages) == 3
+    assert any("no summary" in e.data.get("text", "") for e in events)
+
+
+def test_compact_limit_follows_the_model(ctx):
+    # BUGS.md #32, #42: a small window lowers the limit; another model does not inherit it
+    from conftest import FakeProvider as FP
+
+    class Small(FP):
+        context_window = 10_000
+
+    agent, big, _ = make(ctx, [])
+    assert agent.compact_limit == 120_000
+    agent._limits[big.label] = 4800
+    assert agent.compact_limit == 4800
+    agent.provider = Small(model="small")
+    assert agent.compact_limit == 6000
+
+
+def test_error_mid_tools_leaves_a_valid_history(ctx):
+    # BUGS.md #34: the call stayed unanswered, so every later request was rejected by the API
+    agent, _, _ = make(ctx, [call("glob", {"pattern": "*"}), reply("ok")])
+    agent._run_tool = lambda c: 1 / 0
+    with pytest.raises(ZeroDivisionError):
+        agent.run("go")
+    assert agent.messages[-1].role == "tool" and agent.messages[-1].is_error
+
+
+def test_non_utf8_file_does_not_poison_the_session(ctx, tmp_path):
+    # BUGS.md #33
+    (ctx.root / "old.txt").write_bytes(b"caf\xe9\n")
+    session = Session(tmp_path / "s", "x")
+    agent, provider, _ = make(ctx, [call("read_file", {"path": "old.txt"}), reply("half \ud83d")], session=session)
+    agent.run("read it")
+    for m in agent.messages:
+        m.content.encode("utf-8")
+    assert "caf\ufffd" in agent.messages[2].content and len(session.load()) == 4
+
+
+def test_stop_ends_a_rate_limit_wait(ctx):
+    # BUGS.md #35
+    from anvil.providers.base import TurnStopped
+
+    class Waiting(FakeProvider):
+        def complete(self, system, messages, tools):
+            agent.stop()
+            self._wait(600)
+
+    provider = Waiting()
+    agent = Agent(provider, default_registry(), ctx, "SYS")
+    assert agent.run("go") == "[stopped by the user]"
+    provider.should_stop = lambda: True
+    with pytest.raises(TurnStopped):
+        provider._check_stop()
+
+
+def test_rerunning_a_test_after_an_edit_is_not_called_a_loop(ctx):
+    # BUGS.md #49
+    script = []
+    for i in range(4):
+        script += [call("bash", {"command": "echo test"}, id=f"t{i}"),
+                   call("write_file", {"path": f"f{i}.txt", "content": "x"}, id=f"w{i}")]
+    agent, _, events = make(ctx, script + [reply("ok")], verify_rounds=0)
+    agent.run("fix")
+    assert not any("not making progress" in e.data["content"] for e in events if e.kind == "tool_end")

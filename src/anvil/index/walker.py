@@ -11,6 +11,15 @@ import os
 import subprocess
 from pathlib import Path
 
+def split_lines(text: str) -> list[str]:
+    """Lines as editors, grep and git count them. str.splitlines() also splits on form feeds, U+2028
+    and others, which shifts every later line number."""
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [l[:-1] if l.endswith("\r") else l for l in lines]
+
+
 SKIP_DIRS = {
     ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "env", "__pycache__", ".mypy_cache",
     ".pytest_cache", ".ruff_cache", "dist", "build", "target", ".next", ".nuxt", ".cache", ".idea",

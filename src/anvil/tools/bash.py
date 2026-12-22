@@ -1,18 +1,18 @@
 """bash: run a shell command in the user's real environment.
 
 The working directory persists between calls (a `cd` sticks). Commands run in
-their own process group and are killed with the group on timeout, so a hung
-dev server cannot freeze the agent.
+their own process group and are killed with the group on timeout, Stop or Ctrl-C,
+so a hung dev server cannot freeze the agent. The project tree is compared before
+and after, so files a command changes are verified and can be undone like edits.
 """
 from __future__ import annotations
 
-import os
 import re
-import signal
-import subprocess
 from pathlib import Path
 from typing import Any
 
+from ..permissions import is_read_only_command
+from ..proc import child_env, run_shell
 from .base import Tool, ToolContext, ToolError, ToolResult
 
 CWD_MARK = "__ANVIL_CWD__"
@@ -65,34 +65,45 @@ class Bash(Tool):
             raise ToolError("command is empty")
         timeout = min(max(int(args.get("timeout") or DEFAULT_TIMEOUT), 1), MAX_TIMEOUT)
         cwd = ctx.cwd if ctx.cwd and Path(ctx.cwd).is_dir() else ctx.root
-        env = dict(os.environ, PAGER="cat", GIT_PAGER="cat", TERM="dumb", NO_COLOR="1")
-        proc = subprocess.Popen(
-            ["bash", "-c", wrap(command)],
-            cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        env = child_env(PAGER="cat", GIT_PAGER="cat", TERM="dumb", NO_COLOR="1")
+        before = None
+        if ctx.track_shell and not is_read_only_command(command):
+            ctx.file_state.user_saved.clear()
+            before = ctx.tree.scan()
         try:
-            out, _ = proc.communicate(timeout=timeout)
-            timed_out = False
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            out, _ = proc.communicate()
-            timed_out = True
-        if WRITES_FILES.search(command):
-            ctx.file_state.changes += 1  # may have changed files: verification is due again
-        text = out.decode("utf-8", errors="replace")
-        body, new_cwd = split_cwd(text)
+            res = run_shell(wrap(command), cwd, env, timeout, ctx.should_stop)
+        finally:  # also after Ctrl-C: what the command wrote before it died still counts
+            self._record_changes(command, before, ctx)
+        body, new_cwd = split_cwd(res.output.decode("utf-8", errors="replace"))
         if new_cwd and Path(new_cwd).is_dir():
             ctx.cwd = Path(new_cwd)
-        if timed_out:
+        if res.timed_out:
             return ToolResult(f"{body}\n[timed out after {timeout}s; process killed. "
                               "Run long-lived servers in the background with `&` and redirect output to a file]",
                               is_error=True)
-        code = proc.returncode
+        if res.stopped:
+            return ToolResult(f"{body}\n[stopped by the user; process killed]", is_error=True)
+        code = res.code
         footer = f"[exit code {code}]" if code else ""
         result = (body + ("\n" + footer if footer else "")).strip() or "(no output)"
         return ToolResult(result, is_error=code != 0)
+
+    @staticmethod
+    def _record_changes(command: str, before: Any, ctx: ToolContext) -> None:
+        """Checkpoint every project file the command changed, so the verification gate, Keep/Undo and
+        /undo see shell writes exactly like edits."""
+        fs = ctx.file_state
+        after = ctx.tree.scan() if before is not None else None
+        if after is not None:
+            change = ctx.tree.compare(before, after)
+            for rel, old, new in change.undoable:
+                if str(ctx.root / rel) not in fs.user_saved:  # saved in the editor meanwhile: not the agent's
+                    fs.changed_by_shell(ctx.root / rel, old, new)
+            if change.other:
+                fs.changes += 1
+                ctx.untracked_writes = True
+            if change.undoable or change.other:
+                return
+        if WRITES_FILES.search(command):  # ignored files, files outside the project, or a project too big to compare
+            fs.changes += 1
+            ctx.untracked_writes = True

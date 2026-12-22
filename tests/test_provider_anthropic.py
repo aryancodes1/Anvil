@@ -1,3 +1,5 @@
+import pytest
+
 from types import SimpleNamespace
 
 from anvil.messages import STOP_END, STOP_REFUSAL, STOP_TOOL, Message, ToolCall
@@ -131,3 +133,32 @@ def test_sdk_objects_are_converted_with_model_dump():
 
 def test_tools_schema_shape():
     assert to_anthropic_tools([ToolSpec("a", "b", {"type": "object"})])[0]["input_schema"] == {"type": "object"}
+
+
+def test_foreign_call_ids_become_valid_and_unique():
+    # BUGS.md #40: after a switch from another model, the API rejected repeated or oddly spelled ids
+    turn = [Message("assistant", "", tool_calls=[ToolCall("call_0", "glob", {}), ToolCall("functions.grep:0", "grep", {})]),
+            Message("tool", "a", tool_call_id="call_0"), Message("tool", "b", tool_call_id="functions.grep:0")]
+    out = to_anthropic_messages([Message("user", "x"), *turn, *turn])
+    uses = [b["id"] for m in out for b in m["content"] if b["type"] == "tool_use"]
+    results = [b["tool_use_id"] for m in out for b in m["content"] if b["type"] == "tool_result"]
+    assert uses == results == ["call_0", "functions_grep_0", "call_0_2", "functions_grep_0_2"]
+
+
+def test_prompt_too_long_is_reported_as_context_too_large():
+    # BUGS.md #41
+    from anvil.providers.base import ContextTooLarge
+
+    class E(Exception):
+        status_code = 400
+
+    class Client:
+        class beta:
+            class messages:
+                @staticmethod
+                def stream(**kw):
+                    raise E("prompt is too long: 210000 tokens > 200000 maximum")
+
+    with pytest.raises(ContextTooLarge) as e:
+        AnthropicProvider(client=Client()).complete("s", [Message("user", "x")], [])
+    assert e.value.limit == 200000

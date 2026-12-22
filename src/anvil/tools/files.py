@@ -15,7 +15,9 @@ import difflib
 from pathlib import Path
 from typing import Any
 
-from .base import Tool, ToolContext, ToolError, ToolResult
+from ..index.walker import split_lines
+from .base import Tool, ToolContext, ToolError, ToolResult, decode
+from .base import write_file as write_text  # re-exported for the UI
 
 MAX_LINE_CHARS = 2000
 DEFAULT_READ_LINES = 400
@@ -25,12 +27,27 @@ def read_text(path: Path) -> str:
     data = path.read_bytes()
     if b"\x00" in data[:8192]:
         raise ToolError(f"{path} looks like a binary file ({len(data)} bytes); not shown")
-    return data.decode("utf-8", errors="surrogateescape")
+    return decode(data)
 
 
-def write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8", errors="surrogateescape", newline="")
+def restore_line_endings(before: str, updated: str) -> str:
+    """Give `updated` (all LF) the line endings of `before`: every untouched line keeps its own, and
+    changed lines get the file's most common one. Files that mix CRLF and LF are not normalised."""
+    crlf, total = before.count("\r\n"), before.count("\n")
+    if crlf == 0:
+        return updated
+    if crlf == total:
+        return updated.replace("\n", "\r\n")
+    main = "\r\n" if crlf * 2 > total else "\n"
+    old = [l + "\n" for l in before.split("\n")]  # "x\r\n" or "x\n"
+    old_plain = [l.replace("\r\n", "\n") for l in old]
+    new = [l + "\n" for l in updated.split("\n")]
+    out = [l[:-1] + main for l in new]
+    for a, b, size in difflib.SequenceMatcher(None, old_plain, new, autojunk=False).get_matching_blocks():
+        out[b:b + size] = old[a:a + size]
+    last = out[-1]
+    out[-1] = last[:-2] if last.endswith("\r\n") else last[:-1]
+    return "".join(out)
 
 
 def short_diff(before: str, after: str, name: str, max_lines: int = 60) -> str:
@@ -66,9 +83,10 @@ class ReadFile(Tool):
             raise ToolError(f"file not found: {args['path']}")
         if path.is_dir():
             raise ToolError(f"{args['path']} is a directory; use glob or bash ls")
+        ctx.check_read(path)
         text = read_text(path)
         ctx.file_state.mark(path, text)
-        lines = text.splitlines()
+        lines = split_lines(text)
         total = len(lines)
         offset = max(int(args.get("offset") or 1), 1)
         limit = max(int(args.get("limit") or DEFAULT_READ_LINES), 1)
@@ -108,7 +126,7 @@ class WriteFile(Tool):
         return f"write {args.get('path', '')} ({len(args.get('content', ''))} chars)"
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        path = ctx.resolve(args["path"], for_write=True)
+        path = ctx.resolve_edit(args["path"])
         previous = None
         if path.exists():
             previous = read_text(path)
@@ -117,7 +135,7 @@ class WriteFile(Tool):
                                 "Read it first so you do not overwrite work.")
         write_text(path, args["content"])
         ctx.file_state.checkpoint(path, previous)
-        ctx.file_state.mark(path, args["content"])
+        ctx.file_state.wrote(path, args["content"])
         verb = "updated" if previous is not None else "created"
         return ToolResult(f"{verb} {ctx.rel(path)} ({len(args['content'].splitlines())} lines)")
 
@@ -179,7 +197,8 @@ def apply_edit(text: str, old: str, new: str, replace_all: bool = False) -> tupl
         n = len([l for l in old_lines])
         while n > 0 and not old_lines[n - 1].strip():
             n -= 1
-        new_lines = _reindent(new, old_lines[0], text_lines[i]).split("\n")
+        k = next(k for k, l in enumerate(old_lines) if l.strip())  # a blank first line has no indentation to compare
+        new_lines = _reindent(new, old_lines[k], text_lines[i + k]).split("\n")
         # the matched span excludes old_string's trailing blank lines; drop new_string's the same way,
         # or a trailing "\n" on both would add an empty line
         trailing_old = len(old_lines) - n
@@ -222,7 +241,7 @@ class EditFile(Tool):
         return f"edit {args.get('path', '')}"
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        path = ctx.resolve(args["path"], for_write=True)
+        path = ctx.resolve_edit(args["path"])
         if not path.exists():
             raise ToolError(f"file not found: {args['path']} (use write_file to create it)")
         raw = read_text(path)
@@ -230,13 +249,12 @@ class EditFile(Tool):
             raise ToolError(f"read {args['path']} before editing it")
         if not ctx.file_state.is_fresh(path, raw):
             raise ToolError(f"{args['path']} changed on disk since you read it; read it again before editing")
-        crlf = "\r\n" in raw
-        text = raw.replace("\r\n", "\n") if crlf else raw
+        text = raw.replace("\r\n", "\n")
         old = args["old_string"].replace("\r\n", "\n")
         new = args["new_string"].replace("\r\n", "\n")
         updated, how = apply_edit(text, old, new, bool(args.get("replace_all")))
-        out = updated.replace("\n", "\r\n") if crlf else updated
+        out = restore_line_endings(raw, updated)
         write_text(path, out)
         ctx.file_state.checkpoint(path, raw)
-        ctx.file_state.mark(path, out)
+        ctx.file_state.wrote(path, out)
         return ToolResult(f"{how} in {ctx.rel(path)}\n{short_diff(text, updated, ctx.rel(path))}")

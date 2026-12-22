@@ -237,3 +237,12 @@ def test_leaked_template_tokens_are_removed():
     p = OllamaProvider(model="qwen3:8b", client=FakeClient([{"message": {"content": "Reading it.\n<|im_start|>"}},
                                                                {"message": {"content": "done"}, "done": True}]))
     assert p.complete("s", [Message(role="user", content="x")], TOOLS).message.content == "Reading it.\ndone"
+
+
+def test_context_window_and_unique_call_ids():
+    # BUGS.md #32, #40
+    p = OllamaProvider(model="llama3.1", client=object(), num_ctx=8192)
+    assert p.context_window == 8192
+    one = [{"message": {"tool_calls": [{"function": {"name": "glob", "arguments": {"pattern": "*"}}}]}, "done": True}]
+    ids = {p._consume(iter(one), []).message.tool_calls[0].id for _ in range(3)}
+    assert len(ids) == 3

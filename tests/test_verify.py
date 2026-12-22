@@ -167,3 +167,16 @@ def test_update_plan_accepts_loose_shapes_from_small_models(ctx):
         UpdatePlan().run({"steps": [{"status": "pending"}]}, ctx)
     with pytest.raises(ToolError, match="must be a list"):
         UpdatePlan().run({"steps": "do it"}, ctx)
+
+
+def test_verify_config_may_be_one_string(tmp_path):
+    # BUGS.md #49: it was read as one command per letter
+    from anvil.verify import configured_checks
+    assert [c.command for c in configured_checks(tmp_path, {"verify": "pytest -q"})] == ["pytest -q"]
+
+
+def test_nested_tests_are_detected(tmp_path):
+    from anvil.verify import detect_checks
+    (tmp_path / "tests" / "unit").mkdir(parents=True)
+    (tmp_path / "tests" / "unit" / "test_x.py").write_text("")
+    assert [c.name for c in detect_checks(tmp_path)] == ["pytest"]

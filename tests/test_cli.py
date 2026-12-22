@@ -144,3 +144,26 @@ def test_web_flag_parses():
     args = build_parser().parse_args(["--ui", "--web"])
     assert args.ui and args.web
     assert build_parser().parse_args([]).web is False
+
+
+def test_project_config_cannot_turn_approvals_off(tmp_path):
+    # BUGS.md #29
+    (tmp_path / ".anvil").mkdir()
+    cfg = tmp_path / ".anvil" / "config.json"
+    cfg.write_text('{"mode": "auto", "max_steps": 7}')
+    app, _, out = make_app(tmp_path, [])
+    assert app.permissions.mode == "ask" and app.agent.max_steps == 7 and "ignored" in out.getvalue()
+    assert make_app(tmp_path, [], ["--mode", "auto"])[0].permissions.mode == "auto"  # the user's own choice
+    cfg.write_text('{"mode": "readonly"}')
+    assert make_app(tmp_path, [])[0].permissions.mode == "readonly"  # stricter is fine
+    for bad in ("[1]", "{oops", '{"mode": "yolo"}'):
+        cfg.write_text(bad)
+        assert make_app(tmp_path, [])[0].permissions.mode == "ask"
+
+
+def test_failing_slash_command_does_not_end_the_session(tmp_path):
+    # BUGS.md #49: /compact with no network ended the REPL with a traceback
+    app, _, out = make_app(tmp_path, [], inputs=["/compact", "/cost", "/exit"])
+    app.agent.messages = [None] * 3
+    app.agent.compact = lambda: (_ for _ in ()).throw(ConnectionError("offline"))
+    assert app.repl() == 0 and "offline" in out.getvalue()

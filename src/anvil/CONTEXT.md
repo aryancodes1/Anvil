@@ -10,11 +10,13 @@ One job: the code. Each module has one responsibility and one test file.
 | `providers/openai_provider.py` | OpenAI + Groq via OpenAI SDK, streamed tool calls | `tests/test_provider_openai.py` |
 | `providers/ollama_provider.py` | local Ollama models: native /api/chat, context size, text tool calls for models without tools | `tests/test_provider_ollama.py` |
 | `providers/__init__.py` | registry, `provider:model` specs, default detection | `tests/test_provider_registry.py` |
-| `permissions.py` | modes, deny list, read-only command detection | `tests/test_permissions.py` |
+| `permissions.py` | modes, deny list, read-only command detection, credential files | `tests/test_permissions.py` |
 | `context.py` | token estimate, output truncation + spill, compaction | `tests/test_context.py` |
 | `tools/base.py` | Tool, ToolContext, FileState (read tracking, undo), ToolRegistry | `tests/test_tools_files.py` |
 | `tools/files.py` | read_file, write_file, edit_file | `tests/test_tools_files.py` |
-| `tools/bash.py` | bash with persistent cwd, timeouts | `tests/test_tools_bash.py` |
+| `proc.py` | run one command: bounded output, timeout, Stop and Ctrl-C kill the process group | `tests/test_tools_bash.py` |
+| `snapshot.py` | compare the project tree around a shell command: what changed, and the old text | `tests/test_tools_bash.py` |
+| `tools/bash.py` | bash with persistent cwd, change tracking | `tests/test_tools_bash.py` |
 | `index/walker.py` | fast file listing honoring .gitignore | `tests/test_search.py` |
 | `tools/search.py` | grep (ripgrep or Python), glob | `tests/test_search.py` |
 | `index/repomap.py` | symbol extraction, cached index, ranking, repo map | `tests/test_repomap.py` |

@@ -140,3 +140,72 @@ def test_fuzzy_edit_does_not_add_a_blank_line():
     assert apply_edit("a\nb  \nc\n", "b\n", "B\n")[0] == "a\nB\nc\n"
     assert apply_edit("def f():\n    x = 1\n    y = 2\n", "x = 1  \ny = 2\n", "x = 10\ny = 20\n")[0] == \
         "def f():\n    x = 10\n    y = 20\n"
+
+
+def _run(ctx, name, **args):
+    from anvil.messages import ToolCall
+    from anvil.tools import default_registry
+    return default_registry().execute(ToolCall("1", name, args), ctx)
+
+
+def test_undo_works_on_crlf_files(ctx):
+    # BUGS.md #37: the undo check read the file with newline translation, so it always saw "a later edit"
+    p = ctx.root / "w.txt"
+    p.write_bytes(b"one\r\ntwo\r\n")
+    _run(ctx, "read_file", path="w.txt")
+    assert not _run(ctx, "edit_file", path="w.txt", old_string="one", new_string="1").is_error
+    ctx.file_state.undo()
+    assert p.read_bytes() == b"one\r\ntwo\r\n"
+
+
+@pytest.mark.parametrize("before,old,new,after", [
+    (b"one\r\ntwo\nthree\n", "three", "3", b"one\r\ntwo\n3\n"),
+    (b"a\r\nb\r\nc\nd\r\n", "b\nc", "b\nx\nc", b"a\r\nb\r\nx\r\nc\nd\r\n"),
+    (b"a\nb\r\nc", "c", "z", b"a\nb\r\nz"),
+    (b"a\r\nb", "b", "z", b"a\r\nz"),
+])
+def test_edit_keeps_the_line_endings_of_untouched_lines(ctx, before, old, new, after):
+    # BUGS.md #37
+    p = ctx.root / "m.txt"
+    p.write_bytes(before)
+    _run(ctx, "read_file", path="m.txt")
+    assert not _run(ctx, "edit_file", path="m.txt", old_string=old, new_string=new).is_error
+    assert p.read_bytes() == after
+
+
+def test_failed_write_leaves_the_file_alone(ctx):
+    # BUGS.md #38: the file was opened (and emptied) before the text was encoded
+    p = ctx.root / "a.txt"
+    p.write_text("precious")
+    _run(ctx, "read_file", path="a.txt")
+    assert _run(ctx, "write_file", path="a.txt", content="half an emoji \ud83d").is_error
+    assert p.read_text() == "precious"
+
+
+@pytest.mark.parametrize("path", [".git/hooks/pre-commit", ".GIT/config", "sub/.git/config", ".anvil/config.json"])
+def test_agent_cannot_write_files_that_run_later(ctx, path):
+    # BUGS.md #44
+    r = _run(ctx, "write_file", path=path, content="x")
+    assert r.is_error and "refusing" in r.content and not (ctx.root / path).exists()
+
+
+def test_line_numbers_match_the_editor(ctx):
+    # BUGS.md #49: a form feed or U+2028 is not a line break
+    (ctx.root / "f.py").write_text("a\x0c\nb = '\u2028'\nc\n", encoding="utf-8")
+    assert "     3\tc" in _run(ctx, "read_file", path="f.py").content
+    assert "f.py:3: c" in _run(ctx, "grep", pattern="^c$").content
+
+
+def test_wrong_argument_types_are_an_error_result(ctx):
+    # BUGS.md #34: summary() ran before validation and raised
+    from anvil.tools import default_registry
+    assert _run(ctx, "write_file", path="a", content=5).is_error
+    assert not _run(ctx, "verify", commands=[1]).content.startswith("permission")
+    assert "5" in default_registry().tools["write_file"].describe({"path": "a", "content": 5})
+
+
+def test_fuzzy_edit_reindents_when_old_string_starts_with_a_blank_line(ctx):
+    # BUGS.md #49
+    from anvil.tools.files import apply_edit
+    out, _ = apply_edit("class A:\n\n    def f(self):\n        pass\n", "\ndef f(self):\n    pass", "\ndef g(self):\n    return 1")
+    assert out == "class A:\n\n    def g(self):\n        return 1\n"

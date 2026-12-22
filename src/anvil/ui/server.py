@@ -66,13 +66,14 @@ from ..context import ContextManager
 from ..cost import CostTracker, UsageHistory
 from ..index.repomap import RepoIndex
 from ..index.walker import SKIP_DIRS
-from ..permissions import MODES, Permissions
+from ..permissions import MODES, Permissions, readable
 from ..prompts import build_system_prompt
 from ..providers import PROVIDERS, ProviderError, list_models, make_provider
 from ..providers.ollama_provider import OllamaClient, PullProgress, ollama_host
 from ..settings import KEY_VARS, Settings, config_dir, pick_folder, recommend_models, total_ram_gb
 from ..session import Session
 from ..tools import ToolContext, ToolError, default_registry
+from ..tools.base import decode
 from ..tools.bash import WRITES_FILES
 from ..tools.files import read_text, write_text
 from . import pty_term
@@ -81,6 +82,7 @@ from ..verify import all_passed, configured_checks, is_test_path, run_checks
 STATIC = Path(__file__).parent / "static"
 MAX_EDITOR_BYTES = 5_000_000
 PERMISSION_TIMEOUT = 600
+MAX_OPENED = 5  # editor tabs one tool call may open
 HEARTBEAT = 5  # seconds between SSE keep-alive comments; a failed write means the page went away
 WEB_URL = os.environ.get("ANVIL_WEB_URL", "https://anvil-ui.vercel.app").rstrip("/")  # the hosted page
 
@@ -133,7 +135,8 @@ class UIState:
                                config_checks=configured_checks(self.root, load_config(self.root)))
         # the terminal panel has its own working directory; it shares the file memory, so shell
         # changes there still invalidate the agent's reads
-        self.term_ctx = ToolContext(root=self.root, file_state=self.ctx.file_state, state_dir=self.ctx.state_dir)
+        self.term_ctx = ToolContext(root=self.root, file_state=self.ctx.file_state, state_dir=self.ctx.state_dir,
+                                    track_shell=False)  # the user's own commands are not the agent's changes
         self.index = RepoIndex(self.root, self.ctx.state_dir / "index.json")
         self.agent = self._new_agent()
 
@@ -144,6 +147,7 @@ class UIState:
             raise ToolError(f"not a folder: {path}")
         with self.idle("opening another folder"):
             self._set_root(target)
+            self.permissions.always.clear()  # "Always allow" was given for the other project
             self.terminals.close_all()  # their shells sit in the old folder
         self.settings.add_recent(str(target))
 
@@ -270,11 +274,11 @@ class UIState:
         self.history.record(model, usage, dollars)
         self._push({"type": "usage", "model": model, "call": {"input": usage.input_tokens, "output": usage.output_tokens,
                     "cache_read": usage.cache_read_tokens, "cache_write": usage.cache_write_tokens},
-                    "session": self.cost.to_dict(), "context": {"used": usage.context_tokens, "limit": self.compact_at}})
+                    "session": self.cost.to_dict(), "context": {"used": usage.context_tokens, "limit": self.agent.compact_limit}})
 
     def usage(self) -> dict[str, Any]:
         return {"session": self.cost.to_dict(), "history": self.history.summary(),
-                "context": {"used": getattr(self.agent, "last_prompt_tokens", 0), "limit": self.compact_at}}
+                "context": {"used": getattr(self.agent, "last_prompt_tokens", 0), "limit": self.agent.compact_limit}}
 
     def clear_usage_history(self) -> dict[str, Any]:
         self.history.clear()
@@ -305,7 +309,7 @@ class UIState:
         data = dict(ev.data)
         if ev.kind == "tool_start":
             tool = self.registry.tools.get(data["name"])
-            data["summary"] = tool.summary(data["args"]) if tool else ""
+            data["summary"] = tool.describe(data["args"]) if tool else ""
         if ev.kind == "tool_end":
             data["content"] = data["content"][:4000]
             self._push_file_changes()
@@ -324,14 +328,18 @@ class UIState:
             if path not in changed:
                 changed.append(path)
         self._ckpt_seen = len(cps)
-        for path in changed:
-            self._push({"type": "file_changed", **self._review_entry(path)})
+        for path in changed:  # a command may change many files: list them all, but open only a few
+            self._push({"type": "file_changed", "open": len(changed) <= MAX_OPENED, **self._review_entry(path)})
 
     def _review_entry(self, path: str) -> dict[str, Any]:
         p = Path(path)
         original = self.reviews.get(path)
+        try:
+            content = read_text(p) if p.is_file() else ""
+        except (ToolError, OSError):  # turned binary or unreadable: must not end the agent's turn
+            content = ""
         return {"path": str(p.relative_to(self.root)), "original": original or "", "new": original is None,
-                "deleted": not p.exists(), "content": read_text(p) if p.is_file() else ""}
+                "deleted": not p.exists(), "content": content}
 
     def pending_reviews(self) -> list[dict[str, Any]]:
         return [self._review_entry(p) for p in self.reviews]
@@ -371,10 +379,13 @@ class UIState:
             raise ToolError(f"no pending agent changes to {rel}")
         if action not in ("keep", "undo"):
             raise ToolError("action must be keep or undo")
-        original = self.reviews.pop(path)
         fs = self.ctx.file_state
+        p = Path(path)
+        if action == "undo" and p.is_file() and not fs.is_agents(p, decode(p.read_bytes())):
+            raise ToolError(f"{rel} was edited after the agent's change; undoing would lose that edit. "
+                            "Keep the file and change it by hand instead.")
+        original = self.reviews.pop(path)
         if action == "undo":
-            p = Path(path)
             if original is None:
                 if p.exists():
                     p.unlink()
@@ -389,12 +400,12 @@ class UIState:
 
     def _ask(self, tool: str, summary: str) -> str:
         """Called from the agent thread: ask the browser and wait for the answer."""
-        if self.events is None:
+        if self.events is None or self.agent.stop_requested:
             return "no"
         pid = uuid.uuid4().hex[:10]
         waiter = {"event": threading.Event(), "answer": "no"}
         self.pending[pid] = waiter
-        self._push({"type": "permission", "id": pid, "tool": tool, "summary": summary[:2000]})
+        self._push({"type": "permission", "id": pid, "tool": tool, "summary": readable(summary, 20_000)})
         waiter["event"].wait(PERMISSION_TIMEOUT)
         self.pending.pop(pid, None)
         return waiter["answer"]
@@ -420,14 +431,16 @@ class UIState:
             self.review_notes = []
 
         def work() -> None:
+            last = {"type": "error", "text": "the turn ended unexpectedly"}
             try:
                 result = self.agent.run(text)
-                q.put({"type": "done", "text": result, "cost": self.cost.report()})
+                last = {"type": "done", "text": result, "cost": self.cost.report()}
             except Exception as e:
-                q.put({"type": "error", "text": f"{type(e).__name__}: {e}"})
+                last = {"type": "error", "text": f"{type(e).__name__}: {e}"}
             finally:
                 self.events = None
-                self.busy.release()
+                self.busy.release()  # before "done": the page may send the next message at once
+                q.put(last)
                 q.put(None)
 
         threading.Thread(target=work, daemon=True).start()
@@ -457,7 +470,10 @@ class UIState:
 
     def save(self, rel: str, content: str) -> None:
         p = self.ctx.resolve(rel, for_write=True)
+        if not isinstance(content, str):
+            raise ToolError("content must be text")
         write_text(p, content)
+        self.ctx.file_state.user_saved.add(str(p))
         # the agent has not seen the user's version: it must read the file again before editing it,
         # and a passing verification no longer covers the code
         self.ctx.file_state.forget(p)
@@ -567,6 +583,11 @@ class UIState:
         for key in list(fs._seen):
             if key == str(old) or key.startswith(str(old) + os.sep):
                 fs._seen.pop(key)  # the agent must re-read before editing
+        for key in list(fs._written):
+            if key == str(old) or key.startswith(str(old) + os.sep):
+                digest = fs._written.pop(key)
+                if new is not None:
+                    fs._written[str(new) + key[len(str(old)):]] = digest
         for key in list(self.reviews):
             if key == str(old) or key.startswith(str(old) + os.sep):
                 original = self.reviews.pop(key)
@@ -639,6 +660,10 @@ class UIState:
             self.agent = self._new_agent()
 
 
+# answered with a 400 and the reason; TypeError and the like are JSON fields of the wrong type
+BAD_REQUEST = (ToolError, ProviderError, OSError, TypeError, ValueError, AttributeError)
+
+
 def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "anvil-ui"
@@ -666,6 +691,10 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
             if origin and origin in state.allowed_origins:
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
+            # no other site may show this page in a frame and trick the user into clicking "Allow"
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            self.send_header("X-Content-Type-Options", "nosniff")
             super().end_headers()
 
         def do_OPTIONS(self) -> None:
@@ -714,7 +743,8 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
         def _authorized(self) -> bool:
             if not self._local_host() or not self._origin_ok():
                 return False
-            if secrets.compare_digest(self.headers.get("X-Anvil-Token", ""), state.token):
+            if secrets.compare_digest(self.headers.get("X-Anvil-Token", "").encode("utf-8", "replace"),
+                                      state.token.encode()):
                 return True
             self._json(403, {"error": "missing or wrong token"})
             return False
@@ -762,7 +792,7 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._stream_term(q.get("id", ""), q.get("from", "0"))
             except KeyError as e:
                 return self._json(404, {"error": str(e).strip("'")})
-            except ToolError as e:
+            except BAD_REQUEST as e:
                 return self._json(400, {"error": str(e)})
             self._json(404, {"error": "not found"})
 
@@ -776,7 +806,7 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                 return
             try:
                 state.save(data.get("path", ""), data.get("content", ""))
-            except ToolError as e:
+            except BAD_REQUEST as e:
                 return self._json(400, {"error": str(e)})
             self._json(200, {"ok": True})
 
@@ -847,7 +877,7 @@ def make_handler(state: UIState) -> type[BaseHTTPRequestHandler]:
                     return self._json(200, {"ok": True})
             except KeyError as e:
                 return self._json(404, {"error": str(e).strip("'")})
-            except (ToolError, ProviderError, OSError) as e:
+            except BAD_REQUEST as e:
                 return self._json(400, {"error": str(e)})
             self._json(404, {"error": "not found"})
 

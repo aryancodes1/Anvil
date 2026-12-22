@@ -14,9 +14,11 @@ from typing import Any
 
 from ..messages import (
     STOP_END, STOP_MAX, STOP_OTHER, STOP_REFUSAL, STOP_TOOL,
-    Message, Response, ToolCall, Usage,
+    Message, Response, ToolCall, Usage, new_call_id,
 )
-from .base import ContextTooLarge, Provider, ProviderError, ToolSpec, get, to_plain
+from .base import (
+    ContextTooLarge, Provider, ProviderError, ToolSpec, TurnStopped, context_overflow, get, to_plain,
+)
 
 _STOP_MAP = {
     "stop": STOP_END,
@@ -217,8 +219,10 @@ class OpenAIProvider(Provider):
             try:
                 stream = self.client.chat.completions.create(**params)
                 return self.consume(stream)
+            except TurnStopped:
+                raise
             except Exception as e:
-                big = too_large(e)
+                big = too_large(e) or context_overflow(e)
                 if big is not None:
                     raise big from e
                 limit = max_tokens_limit(e)
@@ -237,7 +241,7 @@ class OpenAIProvider(Provider):
                     wait = min(2.0 ** server_errors, 30.0)
                     self._notice(f"{self.name}: {getattr(e, 'status_code', None) or 'connection'} error; "
                                  f"retrying in {wait:.0f}s" + self._discard_note())
-                    self.sleep(wait)
+                    self._wait(wait)
                     continue
                 if getattr(e, "status_code", None) != 429:
                     raise
@@ -250,7 +254,7 @@ class OpenAIProvider(Provider):
                     self._notice(msg)
                     raise ProviderError(msg) from e
                 self._notice(f"{self.name} rate limit reached; waiting {format_wait(wait)}, then continuing")
-                self.sleep(wait)
+                self._wait(wait)
                 waited += wait
 
     def _discard_note(self) -> str:
@@ -266,16 +270,12 @@ class OpenAIProvider(Provider):
         if self.min_interval > 0:
             gap = _LAST_CALL.get(self._endpoint, float("-inf")) + self.min_interval - self.clock()
             if gap > 0:
-                self.sleep(gap)
+                self._wait(gap)
         _LAST_CALL[self._endpoint] = self.clock()
 
     @staticmethod
     def clock() -> float:
         return time.monotonic()
-
-    @staticmethod
-    def sleep(seconds: float) -> None:
-        time.sleep(seconds)
 
     def consume(self, stream: Any) -> Response:
         """Fold a chat-completions chunk stream into one Response."""
@@ -284,6 +284,7 @@ class OpenAIProvider(Provider):
         finish = None
         usage_obj = None
         for chunk in stream:
+            self._check_stop()
             if get(chunk, "usage"):
                 usage_obj = get(chunk, "usage")
             choices = get(chunk, "choices") or []
@@ -316,7 +317,7 @@ class OpenAIProvider(Provider):
         for idx in sorted(slots):
             s = slots[idx]
             args, err = parse_arguments(s["args"])
-            calls.append(ToolCall(id=s["id"] or f"call_{idx}", name=s["name"], arguments=args, parse_error=err,
+            calls.append(ToolCall(id=s["id"] or new_call_id(), name=s["name"], arguments=args, parse_error=err,
                                   extra=s["extra"]))
 
         prompt = get(usage_obj, "prompt_tokens", 0) or 0

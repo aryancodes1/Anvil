@@ -9,7 +9,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from ..index.walker import list_files
+from ..index.walker import SKIP_DIRS, list_files, split_lines
+from ..permissions import is_secret_path
 from .base import Tool, ToolContext, ToolError, ToolResult
 
 MAX_LINE = 300
@@ -55,6 +56,8 @@ def python_grep(root: Path, base: Path, regex: re.Pattern[str], glob: str | None
         shown = str(Path(rel).relative_to(base)) if Path(rel).is_absolute() and base.is_dir() else rel
         if glob and not _glob_match(shown, glob):
             continue
+        if rel != str(base) and root / rel != base and is_secret_path(rel):
+            continue  # .env and keys are searched only when named (and approved)
         p = root / rel if not Path(rel).is_absolute() else Path(rel)
         try:
             data = p.read_bytes()
@@ -62,7 +65,7 @@ def python_grep(root: Path, base: Path, regex: re.Pattern[str], glob: str | None
             continue
         if b"\x00" in data[:8192]:
             continue
-        for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+        for n, line in enumerate(split_lines(data.decode("utf-8", "replace")), 1):
             if regex.search(line):
                 total += 1
                 if len(hits) < limit:
@@ -75,11 +78,18 @@ def rg_grep(root: Path, base: Path, pattern: str, glob: str | None, ignore_case:
     rg = shutil.which("rg")
     if not rg:
         return None
-    cmd = [rg, "--line-number", "--with-filename", "--no-heading", "--color", "never", "--max-columns", "1000"]
+    cmd = [rg, "--line-number", "--with-filename", "--no-heading", "--null", "--color", "never",
+           "--max-columns", "1000", "--hidden",  # .github/ and the like
+           "--no-require-git"]  # honor .gitignore outside a git repository too, like the Python search
     if ignore_case:
         cmd.append("-i")
     if glob:
         cmd += ["--glob", glob]
+    # after the caller's glob, because the last match wins: skip node_modules, .venv ... as list_files does
+    inside = base.relative_to(root).parts if base.is_relative_to(root) else base.parts
+    skip = {".git"} if SKIP_DIRS.intersection(inside) else SKIP_DIRS
+    for d in sorted(skip):
+        cmd += ["--glob", f"!{d}/"]
     cmd += ["-e", pattern, str(base)]
     try:
         res = subprocess.run(cmd, cwd=root, capture_output=True, timeout=60)
@@ -88,10 +98,12 @@ def rg_grep(root: Path, base: Path, pattern: str, glob: str | None, ignore_case:
     if res.returncode not in (0, 1):
         return None
     hits, total = [], 0
-    for line in res.stdout.decode("utf-8", "replace").splitlines():
-        parts = line.split(":", 2)
-        if len(parts) < 3 or not parts[1].isdigit():
+    for line in split_lines(res.stdout.decode("utf-8", "replace")):
+        name, _, rest = line.partition("\0")  # --null: a file name may contain ":"
+        number, _, matched = rest.partition(":")
+        if not number.isdigit() or (is_secret_path(name) and Path(name) != base):
             continue
+        parts = (name, number, matched)
         total += 1
         if len(hits) < limit:
             path = Path(parts[0])
@@ -133,6 +145,7 @@ class Grep(Tool):
         base = ctx.resolve(args.get("path") or ".")
         if not base.exists():
             raise ToolError(f"path not found: {args.get('path')}")
+        ctx.check_read(base)
         mode = args.get("output") or "content"
         limit = max(int(args.get("max_results") or 100), 1)
         scan_limit = limit if mode == "content" else 100_000

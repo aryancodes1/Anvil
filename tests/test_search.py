@@ -1,3 +1,4 @@
+import shutil
 import re
 import subprocess
 
@@ -89,3 +90,18 @@ def test_grep_outside_project_and_globstar_matches_zero_dirs(repo, tmp_path_fact
     (repo.root / "src" / "x.py").write_text("hello = 1\n")
     assert "src/x.py" in Glob().run({"pattern": "src/**/*.py"}, repo).content
     assert "src/x.py" in Grep().run({"pattern": "hello", "glob": "src/**/*.py"}, repo).content
+
+
+@pytest.mark.skipif(not shutil.which("rg"), reason="ripgrep is not installed")
+@pytest.mark.parametrize("args", [{}, {"glob": "*.js"}, {"glob": "src/**/*.py"}, {"path": "src"}, {"path": "src/app.py"}])
+def test_ripgrep_and_python_search_agree(repo, monkeypatch, args):
+    # BUGS.md #51: with ripgrep installed, a project outside git got node_modules and ignored files too
+    import anvil.tools.search as search
+    (repo.root / ".github").mkdir()
+    (repo.root / ".github" / "ci.yml").write_text("# TODO ci\n")
+    (repo.root / "a:1:b.txt").write_text("TODO colon\n")
+    (repo.root / ".env").write_text("TODO=secret\n")
+    find = lambda: sorted(Grep().run({"pattern": "TODO", **args}, repo).content.splitlines())
+    with_rg = find()
+    monkeypatch.setattr(search, "rg_grep", lambda *a: None)
+    assert with_rg == find() and not any("secret" in line for line in with_rg)

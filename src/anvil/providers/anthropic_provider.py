@@ -9,13 +9,14 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ..messages import (
     STOP_END, STOP_MAX, STOP_OTHER, STOP_REFUSAL, STOP_TOOL,
     Message, Response, ToolCall, Usage,
 )
-from .base import Provider, ToolSpec, get, to_plain
+from .base import Provider, ToolSpec, TurnStopped, context_overflow, get, to_plain
 
 FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"}
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -29,20 +30,37 @@ _STOP_MAP = {
 }
 
 
+def _call_id(original: str, used: set[str]) -> str:
+    """An id the API accepts: only [a-zA-Z0-9_-], and unique in the request. Calls made by another model
+    earlier in the chat may break both rules."""
+    base = re.sub(r"[^a-zA-Z0-9_-]", "_", original) or "call"
+    out, n = base, 2
+    while out in used:
+        out, n = f"{base}_{n}", n + 1
+    used.add(out)
+    return out
+
+
 def to_anthropic_messages(messages: list[Message], provider_name: str = "anthropic") -> list[dict[str, Any]]:
     """Neutral messages -> Anthropic `messages` (alternating roles, tool results as user blocks)."""
     out: list[dict[str, Any]] = []
+    used: set[str] = set()  # tool-call ids in the request so far
+    ids: dict[str, str] = {}  # this turn's call ids -> the ids sent
     for m in messages:
         if m.role == "user":
-            role, blocks = "user", [{"type": "text", "text": m.content or "(empty)"}]
+            text = m.content if m.content.strip() else "(empty)"  # blank text blocks are rejected
+            role, blocks = "user", [{"type": "text", "text": text}]
         elif m.role == "assistant":
             role = "assistant"
             if m.raw is not None and m.provider == provider_name:
                 blocks = list(m.raw)
+                ids = {tc.id: tc.id for tc in m.tool_calls}
+                used.update(ids)
             else:
-                blocks = [{"type": "text", "text": m.content}] if m.content else []
+                ids = {tc.id: _call_id(tc.id, used) for tc in m.tool_calls}
+                blocks = [{"type": "text", "text": m.content}] if m.content.strip() else []
                 blocks += [
-                    {"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.arguments}
+                    {"type": "tool_use", "id": ids[tc.id], "name": tc.name, "input": tc.arguments}
                     for tc in m.tool_calls
                 ]
             if not blocks:
@@ -51,7 +69,7 @@ def to_anthropic_messages(messages: list[Message], provider_name: str = "anthrop
             role = "user"
             block: dict[str, Any] = {
                 "type": "tool_result",
-                "tool_use_id": m.tool_call_id,
+                "tool_use_id": ids.get(m.tool_call_id or "", m.tool_call_id),
                 "content": m.content or "(no output)",
             }
             if m.is_error:
@@ -106,10 +124,19 @@ class AnthropicProvider(Provider):
 
     def complete(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> Response:
         params = self.build_params(system, messages, tools)
-        with self.client.beta.messages.stream(**params) as stream:
-            for text in stream.text_stream:
-                self._emit(text)
-            final = stream.get_final_message()
+        try:
+            with self.client.beta.messages.stream(**params) as stream:
+                for text in stream.text_stream:
+                    self._check_stop()
+                    self._emit(text)
+                final = stream.get_final_message()
+        except TurnStopped:
+            raise
+        except Exception as e:
+            big = context_overflow(e)
+            if big is not None:
+                raise big from e
+            raise
         return self.parse(final)
 
     def parse(self, final: Any) -> Response:

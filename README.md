@@ -293,20 +293,26 @@ The agent is not trusted to decide that it is finished.
   force-pushing to main, `mkfs`, fork bombs and others.
 - **Read-only commands** such as `ls`, `cat`, `grep`, `git status` and `git diff` run without
   asking. A pipe of read-only commands is still read-only; redirects, command or process
-  substitution, `tee`, a lone `&` or a newline make it count as a write.
+  substitution, `$variables`, `tee`, a lone `&`, a newline, or an option that writes or runs
+  something (`rg --pre`, `sort -o`) make it count as a write.
+- **Credentials.** Reading `.env`, private keys, `~/.ssh` or `~/.aws` asks first (except in
+  `auto`), and keys Anvil loaded are hidden from the commands the agent runs.
+- **Projects are not trusted with your settings.** A project's config cannot switch on `auto`, its
+  `.env` can set API keys but not where they are sent, and the agent cannot edit `.git/` or
+  `.anvil/`.
 - **Edit guards.** The agent must read a file before editing it, and an edit is refused if the
   file changed since that read. The text to replace must match exactly once, with a fallback
   that tolerates whitespace and re-indents. CRLF line endings are kept.
-- **Undo.** Every agent write is checkpointed, so `/undo` (terminal) or ↶ / Undo (editor) can
-  restore it.
-- **Commands that hang** are killed with their whole process group when they time out.
+- **Undo.** Every agent write is checkpointed, including files changed by its shell commands, so
+  `/undo` (terminal) or ↶ / Undo (editor) can restore it. It refuses if you edited the file since.
+- **Commands that hang** are killed with their whole process group on timeout, Stop or Ctrl-C.
 - **Sessions** are saved as JSONL in `.anvil/sessions/`. If Anvil crashes, `--resume` picks up
   where it left off.
 
 ## Configuration
 
 Settings go in `.anvil/config.json` in a project, or in `~/.config/anvil/config.json` for all
-projects. The project file wins.
+projects. The project file wins, except that it cannot set `mode` to `auto`.
 
 ```json
 {
@@ -324,7 +330,7 @@ projects. The project file wins.
 | Key | Meaning | Default |
 |---|---|---|
 | `model` | `provider:model` to start with | first provider with a key |
-| `mode` | `ask`, `auto` or `readonly` | `ask` |
+| `mode` | `ask`, `auto` (your own file only) or `readonly` | `ask` |
 | `effort` | Claude effort: `low` … `max` | `high` |
 | `max_steps` | model calls per request | 60 |
 | `compact_at` | compact the history above this many prompt tokens | 120000 |
@@ -409,11 +415,13 @@ client, and a fake Ollama server is used for its HTTP tests.
 
 ## Known limitations
 
-- File changes made through `bash`, such as `sed -i` or a code generator, are not covered by
-  Keep/Undo or `/undo`. Anvil says so at the end of the turn; check them with `git diff`
-  (BUGS.md #26).
-- The agent's read tools can read files outside the project, including secrets, without asking
-  (BUGS.md #27; deliberately left open).
+- Undo covers text files that shell commands change, but not binary, very large or git-ignored
+  files, files outside the project, or a command that moves git HEAD. Anvil says so at the end of
+  the turn (BUGS.md #30).
+- The agent can read files outside the project without asking, apart from files that usually hold
+  credentials. Those are recognised by name only (BUGS.md #27).
+- The permission checks are not a sandbox: approved commands and the project's tests run with your
+  full rights.
 - The symbol index is regex-based. Tree-sitter would be more accurate for C++ and Java.
 - `gpt-6-astra` is the assumed current OpenAI model ID. Pass `-m openai:<model>` if yours differs.
 - Small local models (7B and below) follow tool instructions less reliably than hosted models.

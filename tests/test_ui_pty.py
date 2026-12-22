@@ -163,3 +163,20 @@ def test_opening_another_folder_hangs_up_terminals(ui, tmp_path_factory, monkeyp
     other = tmp_path_factory.mktemp("other")
     assert req(base, "/api/open", state, "POST", {"path": str(other)})[0] == 200
     assert state.terminals.list() == [] and not term.alive
+
+
+def test_ctrl_c_works_when_anvil_was_started_in_the_background(tmp_path):
+    # BUGS.md #50: a background process ignores SIGINT and the shell inherited that
+    import signal
+    before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        t = Terminal(tmp_path, shell=["/bin/sh"])
+    finally:
+        signal.signal(signal.SIGINT, before)
+    try:
+        t.write("sleep 30; echo status=$?\r")
+        time.sleep(0.5)
+        t.write("\x03")
+        read_until(t, "status=130", timeout=5)
+    finally:
+        t.close()

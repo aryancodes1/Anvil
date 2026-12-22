@@ -89,7 +89,7 @@ class Verify(Tool):
 
     def summary(self, args: dict[str, Any]) -> str:
         cmds = args.get("commands")
-        return "; ".join(cmds) if cmds else "project checks"
+        return "; ".join(map(str, cmds)) if cmds else "project checks"
 
     def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         cmds = [c for c in (args.get("commands") or []) if isinstance(c, str) and c.strip()]
@@ -101,7 +101,7 @@ class Verify(Tool):
         if not checks:
             raise ToolError("no checks detected for this project. Write a deterministic test for the change, "
                             "then call verify with commands=[...] that runs it (e.g. 'python3 -m pytest -q').")
-        results = run_checks(checks, ctx.root)
+        results = run_checks(checks, ctx.root, should_stop=ctx.should_stop)
         ctx.record_verification(results)
         if cmds and all_passed(results):
             ctx.remember_checks(extra)

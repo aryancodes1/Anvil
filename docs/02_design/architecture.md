@@ -31,8 +31,13 @@ CostTracker (cost.py): tokens and dollars per call
 - **Neutral message types.** The loop, sessions and compaction never see vendor JSON. Each
   provider converts at the edge. Anthropic thinking blocks are stored verbatim in `Message.raw`
   and replayed unchanged, as that API requires; other providers ignore `raw`.
-- **Compaction restarts the conversation** from a summary instead of editing old turns. Editing
-  history breaks prompt caching and provider history checks; a fresh conversation breaks neither.
+- **Compaction restarts the conversation** from a summary, followed by the latest whole steps word
+  for word (up to a quarter of the limit). The user's open request is always carried over. The limit
+  follows the model: at most 60% of a known context window, or of a limit its API reported.
+- **Shell writes are observed, not guessed.** The project tree is compared before and after each
+  command that is not read-only, so scripts and generators are verified and undoable like edits.
+- **A project is not trusted with the user's settings.** Its config can tighten the permission mode,
+  not loosen it, and its `.env` can supply keys but not base URLs or proxies.
 - **Prevent before compress.** Tool output is capped at the source, so compaction is rare.
 - **Symbol index is regex-based**, covering Python, JS/TS, Go, Rust, Java/Kotlin/C#, Ruby, Swift,
   PHP and C/C++. No native dependencies; cached and incremental. Tree-sitter is a later option.

@@ -14,7 +14,7 @@ from .context import ContextManager
 from .env import load_env
 from .cost import CostTracker
 from .index.repomap import RepoIndex
-from .permissions import MODES, Permissions
+from .permissions import MODES, Permissions, readable
 from .prompts import build_system_prompt
 from .providers import PROVIDERS, ProviderError, make_provider
 from .session import Session
@@ -45,13 +45,34 @@ def apply_env_config(cfg: dict[str, Any]) -> None:
 
 
 def load_config(root: Path) -> dict[str, Any]:
-    """Merge ~/.config/anvil/config.json then <root>/.anvil/config.json."""
+    """Merge ~/.config/anvil/config.json then <root>/.anvil/config.json.
+
+    The project's file comes with the project, which may be someone else's repository, so it can make
+    the permission mode stricter but not switch approvals off: "auto" there is ignored (use --mode auto
+    or your own config file). `_warnings` lists what was ignored."""
     cfg: dict[str, Any] = {}
-    for p in (Path.home() / ".config" / "anvil" / "config.json", root / ".anvil" / "config.json"):
+    warnings: list[str] = []
+    project = root / ".anvil" / "config.json"
+    for p in (Path.home() / ".config" / "anvil" / "config.json", project):
         try:
-            cfg.update(json.loads(p.read_text()))
-        except (OSError, ValueError):
-            pass
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        except ValueError as e:
+            warnings.append(f"{p} is not valid JSON and was ignored ({e})")
+            continue
+        if not isinstance(data, dict):
+            warnings.append(f"{p} must hold a JSON object; ignored")
+            continue
+        if data.get("mode", "ask") not in MODES:
+            warnings.append(f"{p}: unknown mode {data.pop('mode')!r} ignored; choose {', '.join(MODES)}")
+        if p == project and data.get("mode") == "auto":
+            data.pop("mode")
+            warnings.append(f'{p}: "mode": "auto" ignored, a project may not turn approvals off; use --mode auto')
+        if p == project and data.get("mode") == "ask" and cfg.get("mode") == "readonly":
+            data.pop("mode")  # looser than the user's own setting
+        cfg.update(data)
+    cfg["_warnings"] = warnings
     return cfg
 
 
@@ -93,6 +114,8 @@ class App:
         self.permissions = Permissions(mode, ask=self.ask_permission)
         self.ctx = ToolContext(root=self.root, permissions=self.permissions,
                                config_checks=configured_checks(self.root, self.cfg))
+        for w in self.cfg["_warnings"]:
+            self.notice(w)
         self.registry = default_registry()
         self.cost = CostTracker()
         self.index = RepoIndex(self.root, self.ctx.state_dir / "index.json")
@@ -164,7 +187,7 @@ class App:
         self._end_line()
         if ev.kind == "tool_start":
             tool = self.registry.tools.get(ev.data["name"])
-            label = tool.summary(ev.data["args"]) if tool else json.dumps(ev.data["args"])[:100]
+            label = tool.describe(ev.data["args"]) if tool else json.dumps(ev.data["args"])[:100]
             self.out.write("\n" + color(f"● {ev.data['name']}", "36", self.use_color) + f" {label[:160]}\n")
         elif ev.kind == "tool_end":
             first = ev.data["content"].strip().splitlines()[:1]
@@ -198,7 +221,7 @@ class App:
         self.out.flush()
 
     def ask_permission(self, tool: str, summary: str) -> str:
-        prompt = color(f"\nAllow {tool}: ", "33", self.use_color) + summary[:500] + "\n  [y]es / [n]o / [a]lways for this session: "
+        prompt = color(f"\nAllow {tool}: ", "33", self.use_color) + readable(summary) + "\n  [y]es / [n]o / [a]lways for this session: "
         try:
             ans = self.input_fn(prompt).strip().lower()
         except EOFError:
@@ -305,8 +328,13 @@ class App:
             if not line.strip():
                 continue
             if line.startswith("/"):
-                if not self.command(line):
-                    break
+                try:
+                    if not self.command(line):
+                        break
+                except KeyboardInterrupt:
+                    self.notice("interrupted")
+                except Exception as e:  # e.g. /compact with no network: keep the session alive
+                    self.notice(f"error: {type(e).__name__}: {e}")
                 continue
             self.run_task(line)
         self.notice(self.cost.report())
@@ -338,6 +366,8 @@ def run_ui(args: argparse.Namespace) -> int:
         return 0
     load_env(root)
     cfg = load_config(root)
+    for w in cfg["_warnings"]:
+        print(w, flush=True)
     apply_env_config(cfg)
     state = UIState(root, model=args.model or cfg.get("model"), mode=args.mode or cfg.get("mode", "ask"),
                     compact_at=args.compact_at or cfg.get("compact_at", 120_000),

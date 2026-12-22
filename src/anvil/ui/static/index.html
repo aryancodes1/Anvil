@@ -787,7 +787,7 @@ async function onFileChanged(ev) {
   const tab = state.tabs.find((t) => t.path === ev.path);
   if (ev.deleted) { if (tab && !tab.dirty) closeTab(ev.path); renderTree(); renderReviewCard(); return; }
   if (tab && tab.dirty) addMsg("notice", `${ev.path} changed on disk while you had unsaved edits; your tab was left as is.`);
-  else await openFile(ev.path, { reload: true });
+  else if (tab || ev.open !== false) await openFile(ev.path, { reload: true });
   renderTree(); renderTabs(); showReview(); renderReviewCard();
 }
 async function reviewFile(path, action) {

@@ -3,6 +3,7 @@ so a crash loses nothing and `--resume` restores the conversation."""
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from pathlib import Path
@@ -16,28 +17,37 @@ class Session:
         self.id = session_id or time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
         self.path = self.directory / f"{self.id}.jsonl"
 
-    def append(self, message: Message) -> None:
+    def _write(self, record: dict) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(message.to_dict(), ensure_ascii=False) + "\n")
+        data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8", "backslashreplace")
+        with self.path.open("ab+") as f:
+            if f.tell() > 0:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":  # a crash tore the last line: do not glue this record onto it
+                    data = b"\n" + data
+            f.write(data)
+
+    def append(self, message: Message) -> None:
+        self._write(message.to_dict())
 
     def mark_compacted(self) -> None:
         """Write a boundary; load() returns only messages after the last one."""
-        self.directory.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps({"_compacted": True}) + "\n")
+        self._write({"_compacted": True})
 
     def load(self) -> list[Message]:
         if not self.path.exists():
             return []
         messages: list[Message] = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
+        # not splitlines(): JSON strings may hold U+2028, U+0085 ... unescaped, and it splits on those
+        for line in self.path.read_text(encoding="utf-8", errors="replace").split("\n"):
             if not line.strip():
                 continue
             try:
                 d = json.loads(line)
             except json.JSONDecodeError:
                 continue  # a torn final line from a crash
+            if not isinstance(d, dict):
+                continue
             if d.get("_compacted"):
                 messages = []
                 continue

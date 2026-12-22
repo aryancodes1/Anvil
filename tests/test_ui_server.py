@@ -645,3 +645,55 @@ def test_token_usage_live_and_history(ui, tmp_path):
     assert len(data["history"]["daily"]) == 7 and data["history"]["daily"][-1]["total"] == 1550
     data = json.loads(req(base, "/api/usage/clear", state, "POST", {})[1])
     assert data["history"]["all"]["calls"] == 0 and data["session"]["calls"] == 1
+
+
+def test_page_cannot_be_framed(ui):
+    # BUGS.md #47: another site could frame the page and steal a click on "Allow"
+    _, _, base = ui
+    with urllib.request.urlopen(base + "/") as r:
+        assert r.headers["X-Frame-Options"] == "DENY" and "frame-ancestors 'none'" in r.headers["Content-Security-Policy"]
+
+
+def test_always_allow_does_not_carry_over_to_another_folder(ui, tmp_path_factory):
+    # BUGS.md #47
+    state, _, base = ui
+    state.permissions.always.add("bash")
+    req(base, "/api/open", state, "POST", {"path": str(tmp_path_factory.mktemp("other"))})
+    assert not state.permissions.always
+
+
+def test_file_undo_refuses_to_overwrite_a_later_user_edit(ui):
+    # BUGS.md #48
+    state, provider, base = ui
+    (state.root / "a.py").write_text("v1\n")
+    provider.script = [call("read_file", {"path": "a.py"}, id="r"),
+                       call("edit_file", {"path": "a.py", "old_string": "v1", "new_string": "v2"}, id="e"), reply("ok")]
+    req(base, "/api/chat", state, "POST", {"text": "edit"})
+    req(base, "/api/file", state, "PUT", {"path": "a.py", "content": "v2 and my work\n"})
+    code, body = req(base, "/api/review", state, "POST", {"path": "a.py", "action": "undo"})
+    assert code == 400 and "edited after" in body and (state.root / "a.py").read_text() == "v2 and my work\n"
+    assert req(base, "/api/review", state, "POST", {"path": "a.py", "action": "keep"})[0] == 200
+
+
+def test_shell_changes_get_a_review_and_undo(ui):
+    # BUGS.md #30 in the UI
+    state, provider, base = ui
+    state.permissions.mode = "auto"
+    (state.root / "a.txt").write_text("v1\n")
+    provider.script = [call("bash", {"command": "python3 -c \"open('a.txt','w').write('v2')\""}), reply("ok"), reply("ok"),
+                       reply("ok"), reply("ok"), reply("ok")]
+    _, raw = req(base, "/api/chat", state, "POST", {"text": "go"})
+    changed = [e for e in events(raw) if e["type"] == "file_changed"]
+    assert [(e["path"], e["original"], e["content"]) for e in changed] == [("a.txt", "v1\n", "v2")]
+    assert req(base, "/api/review", state, "POST", {"path": "a.txt", "action": "undo"})[0] == 200
+    assert (state.root / "a.txt").read_text() == "v1\n"
+
+
+@pytest.mark.parametrize("path,method,body", [
+    ("/api/file", "PUT", {"path": "a.txt", "content": 5}), ("/api/file", "PUT", {"path": "src", "content": "x"}),
+    ("/api/chat", "POST", {"text": 5}), ("/api/run", "POST", {"command": ["ls"]}),
+])
+def test_wrong_json_types_get_400(ui, path, method, body):
+    # BUGS.md #49: the connection was dropped with no answer
+    state, _, base = ui
+    assert req(base, path, state, method, body)[0] == 400

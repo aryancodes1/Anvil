@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Iterator
 
-from ..messages import STOP_END, STOP_MAX, STOP_TOOL, Message, Response, ToolCall, Usage
+from ..messages import STOP_END, STOP_MAX, STOP_TOOL, Message, Response, ToolCall, Usage, new_call_id
 from .base import Provider, ProviderError, ToolSpec
 
 DEFAULT_HOST = "http://127.0.0.1:11434"
@@ -225,7 +225,7 @@ def parse_text_tool_calls(text: str, tool_names: set[str], tools: list[ToolSpec]
                 obj = json.loads(m.group(1))
             except json.JSONDecodeError as e:
                 if regex is TOOL_CALL_RE:
-                    calls.append(ToolCall(id=f"call_{len(calls)}", name="", arguments={},
+                    calls.append(ToolCall(id=new_call_id(), name="", arguments={},
                                           parse_error=f"invalid JSON in tool_call ({e})"))
                     spans.append(m.span())
                 continue
@@ -245,7 +245,7 @@ def parse_text_tool_calls(text: str, tool_names: set[str], tools: list[ToolSpec]
                 except json.JSONDecodeError:
                     args = {}
             err = None if isinstance(args, dict) else "arguments must be a JSON object"
-            calls.append(ToolCall(id=f"call_{len(calls)}", name=str(name or ""),
+            calls.append(ToolCall(id=new_call_id(), name=str(name or ""),
                                   arguments=args if isinstance(args, dict) else {}, parse_error=err))
             spans.append(m.span())
     for start, end, obj in _bare_json_calls(text, tool_names, spans):
@@ -256,7 +256,7 @@ def parse_text_tool_calls(text: str, tool_names: set[str], tools: list[ToolSpec]
             except json.JSONDecodeError:
                 args = {}
         ok = isinstance(args, dict)
-        calls.append(ToolCall(id=f"call_{len(calls)}", name=str(obj.get("name") or obj.get("tool")),
+        calls.append(ToolCall(id=new_call_id(), name=str(obj.get("name") or obj.get("tool")),
                               arguments=args if ok else {}, parse_error=None if ok else "arguments must be a JSON object"))
         spans.append((start, end))
     for s, e in sorted(spans, reverse=True):
@@ -320,6 +320,10 @@ class OllamaProvider(Provider):
     def _make_client(self) -> Any:
         return OllamaClient()
 
+    @property
+    def context_window(self) -> int:
+        return self.num_ctx  # Ollama silently drops the oldest messages past this; it reports no error
+
     def build_body(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> dict[str, Any]:
         from ..prompts import BASE, LOCAL_BASE
         system = system.replace(BASE, LOCAL_BASE, 1)
@@ -369,6 +373,7 @@ class OllamaProvider(Provider):
         held = bool(tools)  # hold back a reply that opens like a tool call written as text
         sent = 0
         for chunk in chunks:
+            self._check_stop()
             msg = chunk.get("message") or {}
             piece = msg.get("content") or ""
             if piece:
@@ -384,7 +389,7 @@ class OllamaProvider(Provider):
             last = chunk
         content = SPECIAL_TOKENS.sub("", "".join(text))  # chat-template tokens some models leak into text
         calls: list[ToolCall] = []
-        for i, tc in enumerate(native):
+        for tc in native:
             fn = tc.get("function") or {}
             args = fn.get("arguments")
             err = None
@@ -395,7 +400,7 @@ class OllamaProvider(Provider):
                     args, err = {}, f"invalid JSON arguments ({e})"
             if not isinstance(args, dict):
                 args, err = {}, err or "arguments must be a JSON object"
-            calls.append(ToolCall(id=tc.get("id") or f"call_{i}", name=fn.get("name", ""), arguments=args, parse_error=err))
+            calls.append(ToolCall(id=tc.get("id") or new_call_id(), name=fn.get("name", ""), arguments=args, parse_error=err))
         raw = content
         if tools and not calls and (self.text_tools or self._looks_like_call(content)):
             # small models often write the call as text instead of using the tool-call channel

@@ -84,3 +84,21 @@ def test_cost_by_model_and_usage_history(tmp_path):
     assert [x["day"] for x in s["daily"]][-1] == "2026-12-17" and s["daily"][-3]["total"] == 1_000_000
     again.clear()
     assert again.summary()["all"]["calls"] == 0 and not (tmp_path / "usage.json").exists()
+
+
+def test_session_survives_unicode_line_separators_and_lone_surrogates(tmp_path):
+    # BUGS.md #39, #33: splitlines() cut the JSON at U+2028 and the message vanished
+    s = Session(tmp_path, "u")
+    s.append(Message("user", "a\u2028b\x85c"))
+    s.append(Message("assistant", "bad \udce9"))
+    assert [m.content for m in s.load()] == ["a\u2028b\x85c", "bad \udce9"]
+
+
+def test_message_after_a_torn_line_is_kept(tmp_path):
+    # BUGS.md #39
+    s = Session(tmp_path, "t")
+    s.append(Message("user", "one"))
+    with s.path.open("a") as f:
+        f.write('{"role": "assi')
+    s.append(Message("user", "two"))
+    assert [m.content for m in s.load()] == ["one", "two"]

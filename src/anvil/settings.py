@@ -13,6 +13,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, MutableMapping
 
+from .env import note_loaded_key
+
 KEY_VARS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "groq": "GROQ_API_KEY",
             "gemini": "GEMINI_API_KEY"}
 MAX_RECENT = 8
@@ -52,13 +54,18 @@ class Settings:
         for provider, key in (self.data.get("keys") or {}).items():
             var = KEY_VARS.get(provider)
             if var and key:
-                self.env[var] = key
+                self._set_env_key(var, key)
                 self.from_ui.add(provider)
         host = self.data.get("ollama_host")
         if host:
             self.env["OLLAMA_HOST"] = host
 
     # ---- API keys ----
+    def _set_env_key(self, var: str, key: str) -> None:
+        self.env[var] = key
+        if self.env is os.environ:
+            note_loaded_key(var)
+
     def set_key(self, provider: str, key: str) -> None:
         if provider not in KEY_VARS:
             raise ValueError(f"no API key for {provider!r}; choose one of {', '.join(KEY_VARS)}")
@@ -69,7 +76,7 @@ class Settings:
         var = KEY_VARS[provider]
         if key:
             keys[provider] = key
-            self.env[var] = key
+            self._set_env_key(var, key)
             self.from_ui.add(provider)
         else:
             keys.pop(provider, None)

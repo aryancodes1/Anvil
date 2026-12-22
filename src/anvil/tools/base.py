@@ -6,12 +6,13 @@ import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..context import truncate_output
-from ..messages import ToolCall
-from ..permissions import Permissions
+from ..messages import ToolCall, scrub
+from ..permissions import Permissions, is_secret_path
 from ..providers.base import ToolSpec
+from ..snapshot import TreeSnapshot
 
 
 @dataclass
@@ -24,6 +25,17 @@ class ToolError(Exception):
     """Raised inside a tool for an expected failure; becomes an error result."""
 
 
+def decode(data: bytes) -> str:
+    """File bytes as text that encodes back to the same bytes: line endings and non-UTF-8 bytes are kept."""
+    return data.decode("utf-8", errors="surrogateescape")
+
+
+def write_file(path: Path, text: str) -> None:
+    data = text.encode("utf-8", errors="surrogateescape")  # first: a failure here must not leave an empty file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
 class FileState:
     """Remembers what the agent has read, so edits on stale or unread files are refused,
     and keeps the pre-edit content of every changed file for /undo."""
@@ -32,6 +44,8 @@ class FileState:
         self._seen: dict[str, str] = {}
         self.checkpoints: list[tuple[str, str | None]] = []  # (path, previous content or None if new)
         self.changes = 0  # bumps on every write, undo, or file-changing shell command
+        self._written: dict[str, str] = {}  # path -> digest of what the agent last left there
+        self.user_saved: set[str] = set()  # files the user saved while a shell command was running
 
     @staticmethod
     def digest(text: str) -> str:
@@ -39,6 +53,23 @@ class FileState:
 
     def mark(self, path: Path, text: str) -> None:
         self._seen[str(path)] = self.digest(text)
+
+    def wrote(self, path: Path, text: str) -> None:
+        """The agent wrote this text with a file tool: it knows the content, and undo may replace it."""
+        self.mark(path, text)
+        self._written[str(path)] = self.digest(text)
+
+    def changed_by_shell(self, path: Path, before: str | None, after: str | None) -> None:
+        """A shell command changed this file. It can be undone, but the agent has not seen the new text."""
+        self.checkpoint(path, before)
+        if after is None:
+            self._written.pop(str(path), None)
+        else:
+            self._written[str(path)] = self.digest(after)
+
+    def is_agents(self, path: Path, current_text: str) -> bool:
+        """The file still holds what the agent left there (nobody edited it since)."""
+        return self._written.get(str(path)) == self.digest(current_text)
 
     def forget(self, path: Path) -> None:
         self._seen.pop(str(path), None)
@@ -62,8 +93,8 @@ class FileState:
         path, previous = self.checkpoints[-1]
         p = Path(path)
         if p.is_file():
-            current = p.read_text(encoding="utf-8", errors="surrogateescape")
-            if not self.is_fresh(p, current):
+            current = decode(p.read_bytes())
+            if not (self.is_agents(p, current) or self.is_fresh(p, current)):
                 raise ToolError(f"{path} changed after the agent's edit; not undoing it (that would lose "
                                 "the later changes). Edit it by hand instead.")
         self.checkpoints.pop()
@@ -73,9 +104,12 @@ class FileState:
             if p.exists():
                 p.unlink()
             self._seen.pop(path, None)
+            self._written.pop(path, None)
         else:
-            p.write_text(previous, encoding="utf-8", errors="surrogateescape", newline="")
-            self.mark(p, previous)
+            write_file(p, previous)
+            if self.was_read(p):
+                self.mark(p, previous)
+            self._written[path] = self.digest(previous)
         return path
 
 
@@ -92,6 +126,10 @@ class ToolContext:
     learned_checks: list = field(default_factory=list)  # verify commands the model proved useful
     last_verification: list = field(default_factory=list)
     verified_changes: int = -1  # file_state.changes value at the last passing verification
+    should_stop: Callable[[], bool] | None = None  # set by the agent: the user pressed Stop
+    track_shell: bool = True  # compare the tree around shell commands (off for the user's own terminal)
+    untracked_writes: bool = False  # a shell command changed something that undo cannot restore
+    tree: TreeSnapshot | None = None
 
     def __post_init__(self) -> None:
         self.root = Path(self.root).resolve()
@@ -99,6 +137,8 @@ class ToolContext:
             self.cwd = self.root
         if self.state_dir is None:
             self.state_dir = self.root / ".anvil"
+        if self.tree is None:
+            self.tree = TreeSnapshot(self.root)
 
     def project_checks(self) -> list:
         """The project's own checks: from config if set, else detected."""
@@ -141,6 +181,23 @@ class ToolContext:
             raise ToolError(f"refusing to write outside the project root ({self.root}): {p}")
         return p
 
+    def resolve_edit(self, path: str) -> Path:
+        """A path for the agent's own file tools. Git's and Anvil's folders are off limits: a hook or a
+        `verify` command written there would run later without anyone approving it."""
+        p = self.resolve(path, for_write=True)
+        parts = [part.lower() for part in p.relative_to(self.root).parts]  # macOS ignores case
+        if ".git" in parts or parts[:1] == [".anvil"]:
+            raise ToolError(f"refusing to edit {path}: files in .git and .anvil control what runs on this machine; "
+                            "ask the user to change them")
+        return p
+
+    def check_read(self, path: Path) -> None:
+        """Ask before a file that usually holds credentials goes to the model provider."""
+        if is_secret_path(str(path)):
+            decision = self.permissions.check_secret_read(self.rel(path))
+            if decision != "allow":
+                raise ToolError(f"permission denied: {decision}")
+
     def rel(self, path: Path) -> str:
         try:
             return str(path.relative_to(self.root))
@@ -160,6 +217,13 @@ class Tool(ABC):
     def summary(self, args: dict[str, Any]) -> str:
         """One-line description for the terminal and for permission prompts."""
         return json.dumps(args)[:120]
+
+    def describe(self, args: dict[str, Any]) -> str:
+        """summary(), but never raising: it runs on whatever arguments the model sent, before validation."""
+        try:
+            return str(self.summary(args))
+        except Exception:
+            return json.dumps(args, default=str)[:120]
 
     @abstractmethod
     def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult: ...
@@ -221,14 +285,14 @@ class ToolRegistry:
         if err:
             return ToolResult(err, True)
         if not tool.read_only:
-            decision = ctx.permissions.check_tool(tool.name, tool.summary(call.arguments), call.arguments)
+            decision = ctx.permissions.check_tool(tool.name, tool.describe(call.arguments), call.arguments)
             if decision != "allow":
                 return ToolResult(f"permission denied: {decision}", True)
         try:
             result = tool.run(call.arguments, ctx)
+            result.content = scrub(truncate_output(result.content, ctx.output_limit, ctx.state_dir / "spill"))
         except ToolError as e:
             return ToolResult(str(e), True)
         except Exception as e:  # a tool bug must not kill the session
-            return ToolResult(f"{type(e).__name__}: {e}", True)
-        result.content = truncate_output(result.content, ctx.output_limit, ctx.state_dir / "spill")
+            return ToolResult(scrub(f"{type(e).__name__}: {e}"), True)
         return result

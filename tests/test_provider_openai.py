@@ -420,3 +420,19 @@ def test_streamed_extra_content_is_kept():
                                                      "extra_content": sig}]}, "finish_reason": "tool_calls"}]}
     r = GeminiProvider().consume([chunk])
     assert r.message.tool_calls[0].extra == sig
+
+
+@pytest.mark.parametrize("text,limit", [
+    ("This model's maximum context length is 131072 tokens. However, you requested 140000 tokens", 131072),
+    ("Error code: 400 - {'code': 'context_length_exceeded'}", None),
+    ("The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)", 1048576),
+])
+def test_context_overflow_is_recognised(text, limit):
+    # BUGS.md #41
+    from anvil.providers.base import context_overflow
+
+    class E(Exception):
+        status_code = 400
+
+    assert context_overflow(E(text)).limit == limit
+    assert context_overflow(E("invalid tool schema")) is None

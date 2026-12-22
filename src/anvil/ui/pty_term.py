@@ -76,6 +76,10 @@ class Terminal:
         self.name = os.path.basename(cmd[0])
 
         def make_controlling() -> None:  # in the child, after setsid: the PTY becomes its terminal
+            # A process started in the background (`anvil --ui &`, some launchers) ignores SIGINT, and
+            # children inherit that: Ctrl+C would do nothing in this terminal.
+            for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
+                signal.signal(sig, signal.SIG_DFL)
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
         try:
@@ -104,9 +108,10 @@ class Terminal:
         code = self.proc.wait()
         with self._cond:
             self.exit_code = code
+            fd, self.fd = self.fd, -1  # the number may be reused at once, e.g. by the next terminal
             self._cond.notify_all()
         try:
-            os.close(self.fd)
+            os.close(fd)
         except OSError:
             pass
 
